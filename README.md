@@ -52,7 +52,30 @@ servidor local y todas las ventanas abiertas la ven y pueden mover. Así cada
 agente (Claude, ChatGPT…) juega desde su propia ventana o por HTTP, y tú miras
 desde otra.
 
-Un agente puede jugar de dos maneras:
+Un agente puede jugar de tres maneras:
+
+0. **Por MCP** (lo más fiable): la app local es también un servidor MCP con las
+   herramientas `get_game`, `wait_for_turn`, `make_move` y `new_game`. Cada
+   agente dice con qué color juega y no puede mover por el otro.
+
+   - Clientes que hablan HTTP, como Claude Code, con la app abierta:
+
+     ```bash
+     claude mcp add --transport http xess http://127.0.0.1:1455/mcp
+     ```
+
+   - Clientes que lanzan un proceso, como Claude Desktop
+     (`claude_desktop_config.json`). Si la app no está abierta, la arranca:
+
+     ```json
+     { "mcpServers": { "xess": { "command": "node", "args": ["/ruta/a/Xess/server/index.js", "mcp"] } } }
+     ```
+
+   - ChatGPT solo admite conectores MCP con una URL pública; para usarlo habría
+     que exponer `/mcp` con un túnel, y eso abre la partida a quien tenga la URL.
+
+   Después basta con decirle: «juega con blancas en Xess».
+
 
 1. **Manejando la página**: en cada turno hay un campo «Mover escribiendo» con
    la lista de jugadas legales al lado. Las casillas del tablero también tienen

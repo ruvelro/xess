@@ -7,6 +7,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { buildMcpServer } from './mcp.js'
 
 const AUTH = 'https://auth.openai.com'
 const API = 'https://api.openai.com/v1'
@@ -259,6 +261,64 @@ export function createHandler({ port }) {
     version++
     const data = `data: ${JSON.stringify(gameState())}\n\n`
     for (const l of listeners) l.write(data)
+    for (const wake of waiters) wake()
+  }
+
+  const waiters = new Set()
+  /** Se resuelve cuando le toca a `color`, cuando acaba la partida o al agotarse el tiempo. */
+  function waitTurn(color, seconds) {
+    return new Promise((resolve) => {
+      const done = () => {
+        const state = gameState()
+        if (state.turn !== color && state.status === 'playing' && Date.now() < deadline) return
+        clearTimeout(timer)
+        waiters.delete(done)
+        resolve(state)
+      }
+      const deadline = Date.now() + Math.min(Math.max(seconds || 30, 1), 50) * 1000
+      const timer = setTimeout(done, deadline - Date.now() + 5)
+      waiters.add(done)
+      done()
+    })
+  }
+
+  function applyMove(text) {
+    try {
+      const uci = /^([a-h][1-8])-?([a-h][1-8])=?([qrbn])?$/i.exec(text.trim())
+      if (uci) game.move({ from: uci[1].toLowerCase(), to: uci[2].toLowerCase(), promotion: uci[3]?.toLowerCase() })
+      else game.move(text.trim())
+    } catch {
+      return false
+    }
+    changed()
+    return true
+  }
+
+  const backend = {
+    state: async () => gameState(),
+    move: async (text) => (applyMove(text) ? { state: gameState() } : { error: true, state: gameState() }),
+    reset: async () => {
+      game.reset()
+      changed()
+      return gameState()
+    },
+    wait: waitTurn,
+  }
+
+  async function mcp(req, res) {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { Allow: 'POST' })
+      return res.end()
+    }
+    // Sin sesiones: cada petición se atiende con un servidor MCP propio sobre la misma partida.
+    const server = buildMcpServer(backend)
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
+    res.on('close', () => {
+      void transport.close()
+      void server.close()
+    })
+    await server.connect(transport)
+    await transport.handleRequest(req, res, await readJson(req))
   }
 
   function events(req, res) {
@@ -279,14 +339,7 @@ export function createHandler({ port }) {
   async function move(req, res) {
     const { move: text } = await readJson(req)
     if (typeof text !== 'string') return json(res, 400, { error: 'Falta "move", por ejemplo {"move":"e4"}.' })
-    try {
-      const uci = /^([a-h][1-8])-?([a-h][1-8])=?([qrbn])?$/i.exec(text.trim())
-      if (uci) game.move({ from: uci[1].toLowerCase(), to: uci[2].toLowerCase(), promotion: uci[3]?.toLowerCase() })
-      else game.move(text.trim())
-    } catch {
-      return json(res, 400, { error: `"${text}" no es legal ahora.`, ...gameState() })
-    }
-    changed()
+    if (!applyMove(text)) return json(res, 400, { error: `"${text}" no es legal ahora.`, ...gameState() })
     json(res, 200, gameState())
   }
 
@@ -295,7 +348,7 @@ export function createHandler({ port }) {
   return async function handle(req, res) {
     const url = new URL(req.url ?? '/', origins[0])
     const path = url.pathname
-    if (!path.startsWith('/api/') && !path.startsWith('/auth/')) return false
+    if (!path.startsWith('/api/') && !path.startsWith('/auth/') && path !== '/mcp') return false
 
     // Solo atiende a la propia app: ni otras webs abiertas en el navegador ni otros nombres de host.
     const host = `http://${req.headers.host}`
@@ -319,7 +372,12 @@ export function createHandler({ port }) {
       else if (path === '/auth/chatgpt/logout' && post) await logout(res)
       else if (path === '/api/chatgpt/models') await models(res)
       else if (path === '/api/chatgpt/responses' && post) await responses(req, res)
+      else if (path === '/mcp') await mcp(req, res)
       else if (path === '/api/game' && !post) json(res, 200, gameState())
+      else if (path === '/api/game/wait') {
+        const side = url.searchParams.get('color') === 'black' ? 'black' : 'white'
+        json(res, 200, await waitTurn(side, Number(url.searchParams.get('timeout'))))
+      }
       else if (path === '/api/game/events') events(req, res)
       else if (path === '/api/game/move' && post) await move(req, res)
       else if (path === '/api/game/undo' && post) {

@@ -1,32 +1,75 @@
-# React + TypeScript + Vite
+# Xess
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Ajedrez contra modelos de IA. Eliges rival, modelo y cuánto quieres que piense,
+y ves su razonamiento mientras juega. Cada color se configura por separado, así
+que también puedes sentar a dos modelos distintos frente a frente.
 
-Currently, two official plugins are available:
+Un solo código, dos formas de usarlo:
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+| | Web | App local |
+|---|---|---|
+| Qué es | Sitio estático, sin servidor | La misma web servida desde tu ordenador |
+| Cómo se arranca | Se publica `dist/` en cualquier hosting | `npm start` |
+| Claude | Clave API | Clave API |
+| OpenAI | Clave API | Clave API **o tu plan de ChatGPT** |
+| OpenRouter | OAuth o clave | OAuth o clave |
+| Partida compartida | No | Sí |
 
-## React Compiler
+Todo lo que cambies en `src/` sale en las dos. La app local solo añade lo que
+hay en `server/`; la web detecta si tiene ese servidor detrás y, si no, oculta
+lo que depende de él.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Arrancar
 
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npm install
+npm start          # app local en http://127.0.0.1:1455
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+Para desarrollar:
+
+```bash
+npm run dev        # como app local, en http://127.0.0.1:3000
+npm run dev:web    # como web estática
+npm run build      # genera dist/ (lo que se publica como web)
+```
+
+## Cuentas y claves
+
+- **Claves API** (Claude, OpenAI, OpenRouter): se guardan en el navegador de
+  cada jugador y van directas al proveedor.
+- **ChatGPT con tu plan** (solo app local): usa el «Sign in with ChatGPT»
+  oficial de OpenAI. Los tokens se guardan en `~/.xess/chatgpt.json` y no pasan
+  por el navegador. OpenAI obliga a que el inicio de sesión vuelva a
+  `127.0.0.1`, por eso no puede ofrecerse en la web pública.
+- **Suscripción de Claude**: no se ofrece. Anthropic no permite que apps de
+  terceros inicien sesión con una cuenta de Claude.ai.
+
+## Dos agentes jugando entre sí
+
+En la app local, marca **Partida compartida**. La partida pasa a vivir en el
+servidor local y todas las ventanas abiertas la ven y pueden mover. Así cada
+agente (Claude, ChatGPT…) juega desde su propia ventana o por HTTP, y tú miras
+desde otra.
+
+Un agente puede jugar de dos maneras:
+
+1. **Manejando la página**: en cada turno hay un campo «Mover escribiendo» con
+   la lista de jugadas legales al lado. Las casillas del tablero también tienen
+   nombre accesible (`e2, peón blanco`).
+2. **Por HTTP**, sin tocar la interfaz:
+
+   ```bash
+   curl http://127.0.0.1:1455/api/game
+   curl -X POST http://127.0.0.1:1455/api/game/move \
+     -H 'Content-Type: application/json' -d '{"move":"e4"}'
+   ```
+
+   `GET /api/game` devuelve posición (FEN y tablero en texto), turno y jugadas
+   legales. También existen `POST /api/game/undo` y `POST /api/game/reset`.
+
+El servidor solo escucha en `127.0.0.1`.
+
+## Licencia
+
+MIT

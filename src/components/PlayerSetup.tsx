@@ -58,7 +58,7 @@ export function PlayerSetup({ title, value, models, connected, onChange, onOpenC
           </label>
           {connected.length <= 1 && (
             <button className="link" onClick={onOpenConnections}>
-              Conecta Claude u OpenAI para elegir sus modelos →
+              Conecta Claude, ChatGPT u OpenAI para elegir sus modelos →
             </button>
           )}
 

@@ -10,6 +10,8 @@ export interface Setup {
   w: PlayerConfig
   b: PlayerConfig
   giveLegalMoves: boolean
+  /** Solo en la app local: la partida vive en el servidor y la ven todas las ventanas. */
+  shared: boolean
 }
 
 const KEYS = 'xess.keys'
@@ -32,5 +34,6 @@ export const loadSetup = () =>
     w: { kind: 'human' },
     b: { kind: 'ai', provider: 'local', modelId: 'azar', effort: '' },
     giveLegalMoves: true,
+    shared: false,
   })
 export const saveSetup = (setup: Setup) => localStorage.setItem(SETUP, JSON.stringify(setup))

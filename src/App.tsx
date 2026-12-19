@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Chess, type Square } from 'chess.js'
 import { EFFORT_LABELS, PROVIDERS, PROVIDER_ORDER, type ModelInfo, type ProviderId } from './ai'
-import { requestMove } from './ai/engine'
+import { requestMove, tryMove } from './ai/engine'
 import { finishOpenRouterLogin } from './ai/openrouter'
 import { Board } from './components/Board'
 import { Connections } from './components/Connections'
+import { MoveInput } from './components/MoveInput'
 import { PlayerSetup } from './components/PlayerSetup'
 import { loadKeys, loadSetup, saveKeys, saveSetup, type Keys, type PlayerConfig, type Setup } from './store'
 
@@ -30,9 +31,22 @@ interface Live {
 }
 
 const idle: ProviderModels = { status: 'idle', list: [] }
+const HUMAN: PlayerConfig = { kind: 'human' }
+
+/** Lo que responde la app local; en la web estática no existe y queda en null. */
+export interface AppInfo {
+  chatgpt: { signedIn: boolean; email: string | null }
+}
+
+const post = (path: string, body: unknown = {}) =>
+  fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 
 function describeError(err: unknown): string {
-  const status = (err as { status?: number })?.status
+  const { status, code } = (err ?? {}) as { status?: number; code?: string }
+  if (code === 'subscription_sharing_usage_limit_exceeded')
+    return 'Has agotado el límite de tu plan de ChatGPT para esta app. Puedes revisarlo en chatgpt.com/settings/usage.'
+  if (code === 'subscription_sharing_user_not_eligible')
+    return 'Tu plan de ChatGPT no incluye el uso desde otras apps.'
   if (status === 401 || status === 403) return 'El proveedor ha rechazado la clave. Revísala en Conexiones.'
   if (status === 429) return 'Has alcanzado el límite de uso o no queda saldo en la cuenta.'
   if (status === 404) return 'Tu cuenta no tiene acceso a este modelo.'
@@ -53,6 +67,7 @@ export default function App() {
   const [models, setModels] = useState<ModelsState>({
     anthropic: idle,
     openai: idle,
+    chatgpt: idle,
     openrouter: idle,
     local: idle,
   })
@@ -60,6 +75,7 @@ export default function App() {
   const [phase, setPhase] = useState<'setup' | 'playing'>('setup')
   const [showConnections, setShowConnections] = useState(false)
   const [notice, setNotice] = useState('')
+  const [app, setApp] = useState<AppInfo | null>(null)
 
   const chessRef = useRef(new Chess())
   const chess = chessRef.current
@@ -108,6 +124,21 @@ export default function App() {
     for (const [id, key] of Object.entries(loadKeys())) {
       if (key) void loadModels(id as ProviderId, key)
     }
+    const url = new URL(location.href)
+    const chatgptError = url.searchParams.get('chatgpt_error')
+    if (chatgptError) setNotice(`ChatGPT: ${chatgptError}`)
+    if (url.searchParams.has('chatgpt')) setShowConnections(true)
+    if (chatgptError || url.searchParams.has('chatgpt')) window.history.replaceState(null, '', url.pathname)
+    fetch('/api/app')
+      .then((r) => r.json())
+      .then((info: AppInfo & { app?: boolean }) => {
+        if (!info.app) return
+        setApp(info)
+        if (info.chatgpt.signedIn) void loadModels('chatgpt', '')
+      })
+      .catch(() => {
+        /* web estática: no hay app local detrás */
+      })
     finishOpenRouterLogin()
       .then((key) => {
         if (key) {
@@ -117,6 +148,12 @@ export default function App() {
       })
       .catch((err) => setNotice(describeError(err)))
   }, [loadModels, connect])
+
+  async function chatgptLogout() {
+    await post('/auth/chatgpt/logout')
+    setApp((a) => a && { chatgpt: { signedIn: false, email: null } })
+    setModels((m) => ({ ...m, chatgpt: idle }))
+  }
 
   const connected = PROVIDER_ORDER.filter((id) => models[id].status === 'ready')
 
@@ -128,16 +165,21 @@ export default function App() {
     saveSetup(next)
   }
 
+  // En una partida compartida mueven quienes estén mirando (personas o agentes), no este navegador.
+  const shared = !!app && setup.shared
+  const players: Record<'w' | 'b', PlayerConfig> = shared ? { w: HUMAN, b: HUMAN } : setup
+
   const modelOf = (p: PlayerConfig) =>
     p.kind === 'ai' ? models[p.provider].list.find((m) => m.id === p.modelId) : undefined
-  const ready = (['w', 'b'] as const).every((c) => setup[c].kind === 'human' || modelOf(setup[c]))
+  const ready = (['w', 'b'] as const).every((c) => players[c].kind === 'human' || modelOf(players[c]))
   const loadingSaved = (['w', 'b'] as const).some((c) => {
-    const p = setup[c]
+    const p = players[c]
     return p.kind === 'ai' && ['idle', 'loading'].includes(models[p.provider].status) && !!keys[p.provider]
   })
 
   function playerName(c: 'w' | 'b') {
-    const p = setup[c]
+    const p = players[c]
+    if (shared) return c === 'w' ? 'Blancas' : 'Negras'
     if (p.kind === 'human') return 'Humano'
     const name = modelOf(p)?.name ?? p.modelId
     return p.effort ? `${name} · ${EFFORT_LABELS[p.effort] ?? p.effort}` : name
@@ -156,11 +198,11 @@ export default function App() {
 
   const over = chess.isGameOver()
   const turn = chess.turn()
-  const aiToMove = phase === 'playing' && !over && setup[turn].kind === 'ai'
+  const aiToMove = phase === 'playing' && !over && players[turn].kind === 'ai'
 
   useEffect(() => {
     if (!aiToMove || aiError) return
-    const player = setup[turn]
+    const player = players[turn]
     if (player.kind !== 'ai') return
     const model = models[player.provider].list.find((m) => m.id === player.modelId)
     if (!model) {
@@ -213,14 +255,40 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiToMove, tick, aiError])
 
-  function humanMove(from: Square, to: Square, promotion?: string) {
-    chess.move({ from, to, promotion })
-    setTick((t) => t + 1)
+  // La partida compartida vive en la app local: aquí solo se refleja lo que llega.
+  useEffect(() => {
+    if (phase !== 'playing' || !shared) return
+    const source = new EventSource('/api/game/events')
+    source.onmessage = (e) => {
+      const { moves } = JSON.parse(e.data) as { moves: string[] }
+      chess.reset()
+      for (const san of moves) chess.move(san)
+      setTick((t) => t + 1)
+    }
+    return () => source.close()
+  }, [phase, shared, chess])
+
+  /** Jugada de una persona (o de un agente que maneja la página), escrita o hecha en el tablero. */
+  function play(text: string) {
+    const san = tryMove(chess.fen(), text)
+    if (!san) return false
+    if (shared) void post('/api/game/move', { move: san })
+    else {
+      chess.move(san)
+      setTick((t) => t + 1)
+    }
+    return true
+  }
+
+  function restart() {
+    if (shared) void post('/api/game/reset')
+    else newGame()
   }
 
   function undo() {
+    if (shared) return void post('/api/game/undo')
     if (!chess.undo()) return
-    while (setup[chess.turn()].kind === 'ai' && chess.history().length) chess.undo()
+    while (players[chess.turn()].kind === 'ai' && chess.history().length) chess.undo()
     const len = chess.history().length
     setNotes((n) => Object.fromEntries(Object.entries(n).filter(([ply]) => Number(ply) < len)))
     setAiError('')
@@ -240,8 +308,9 @@ export default function App() {
 
   const history = chess.history({ verbose: true })
   const last = history[history.length - 1]
-  const hasHuman = setup.w.kind === 'human' || setup.b.kind === 'human'
-  const base = setup.w.kind === 'ai' && setup.b.kind === 'human' ? 'b' : 'w'
+  const hasHuman = players.w.kind === 'human' || players.b.kind === 'human'
+  const base = players.w.kind === 'ai' && players.b.kind === 'human' ? 'b' : 'w'
+  const movable = phase === 'playing' && !over && players[turn].kind === 'human' ? turn : null
   const orientation = flipped ? (base === 'w' ? 'b' : 'w') : base
   const rows: { n: number; w?: string; b?: string }[] = []
   history.forEach((m, i) => {
@@ -279,6 +348,24 @@ export default function App() {
               dos modelos frente a frente y mirar.
             </p>
           </div>
+          {app && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={setup.shared}
+                onChange={(e) => updateSetup({ shared: e.target.checked })}
+              />
+              <span>
+                Partida compartida
+                <small className="muted">
+                  {' '}
+                  — todas las ventanas abiertas ven y mueven la misma partida; pensada para que dos
+                  personas o dos agentes jueguen cada uno desde la suya
+                </small>
+              </span>
+            </label>
+          )}
+          {!shared && (
           <div className="players">
             {(['w', 'b'] as const).map((c) => (
               <PlayerSetup
@@ -292,6 +379,8 @@ export default function App() {
               />
             ))}
           </div>
+          )}
+          {!shared && (
           <label className="check">
             <input
               type="checkbox"
@@ -303,15 +392,18 @@ export default function App() {
               <small className="muted"> — desactívalo para que tenga que leer el tablero por sí solo</small>
             </span>
           </label>
+          )}
           <button
             className="primary big"
             disabled={!ready}
             onClick={() => {
-              newGame()
+              // A una partida compartida se entra tal como esté; no se reinicia al unirse.
+              if (shared) setNotes({})
+              else newGame()
               setPhase('playing')
             }}
           >
-            {loadingSaved ? 'Cargando modelos…' : 'Empezar partida'}
+            {loadingSaved ? 'Cargando modelos…' : shared ? 'Entrar en la partida' : 'Empezar partida'}
           </button>
         </main>
       ) : (
@@ -324,9 +416,9 @@ export default function App() {
             <Board
               chess={chess}
               orientation={orientation}
-              movable={!over && setup[turn].kind === 'human' ? turn : null}
+              movable={movable}
               lastMove={last ? { from: last.from, to: last.to } : null}
-              onMove={humanMove}
+              onMove={(from: Square, to: Square, promotion?: string) => void play(`${from}${to}${promotion ?? ''}`)}
             />
             <div className="nameplate">
               <span className={`dot ${orientation}`} />
@@ -356,6 +448,8 @@ export default function App() {
                 {live.text && <p>{live.text}</p>}
               </section>
             )}
+
+            {movable && <MoveInput key={history.length} legalMoves={chess.moves()} onSubmit={play} />}
 
             <section className="card moves">
               <h3>Jugadas</h3>
@@ -409,14 +503,14 @@ export default function App() {
               <button onClick={() => void navigator.clipboard.writeText(chess.pgn())} disabled={!history.length}>
                 Copiar PGN
               </button>
-              <button onClick={newGame}>Reiniciar</button>
+              <button onClick={restart}>Reiniciar</button>
               <button
                 onClick={() => {
-                  newGame()
+                  if (!shared) newGame()
                   setPhase('setup')
                 }}
               >
-                Cambiar rival
+                {shared ? 'Salir' : 'Cambiar rival'}
               </button>
             </div>
           </aside>
@@ -427,6 +521,8 @@ export default function App() {
         <Connections
           keys={keys}
           models={models}
+          app={app}
+          onChatgptLogout={() => void chatgptLogout()}
           onConnect={(id, key) => void connect(id, key)}
           onDisconnect={disconnect}
           onClose={() => setShowConnections(false)}

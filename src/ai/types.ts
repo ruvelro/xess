@@ -1,4 +1,4 @@
-export type ProviderId = 'anthropic' | 'openai' | 'openrouter' | 'local'
+export type ProviderId = 'anthropic' | 'openai' | 'chatgpt' | 'openrouter' | 'local'
 
 export interface ModelInfo {
   id: string

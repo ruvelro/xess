@@ -1,11 +1,13 @@
 import { useState } from 'react'
 import { PROVIDERS, type ProviderId } from '../ai'
 import { startOpenRouterLogin } from '../ai/openrouter'
-import type { ModelsState } from '../App'
+import type { AppInfo, ModelsState } from '../App'
 
 interface Props {
   keys: Partial<Record<ProviderId, string>>
   models: ModelsState
+  app: AppInfo | null
+  onChatgptLogout: () => void
   onConnect: (id: ProviderId, key: string) => void
   onDisconnect: (id: ProviderId) => void
   onClose: () => void
@@ -13,7 +15,7 @@ interface Props {
 
 const KEYED: ProviderId[] = ['anthropic', 'openai', 'openrouter']
 
-export function Connections({ keys, models, onConnect, onDisconnect, onClose }: Props) {
+export function Connections({ keys, models, app, onChatgptLogout, onConnect, onDisconnect, onClose }: Props) {
   const [drafts, setDrafts] = useState<Partial<Record<ProviderId, string>>>({})
 
   return (
@@ -29,6 +31,40 @@ export function Connections({ keys, models, onConnect, onDisconnect, onClose }: 
           Cada jugador usa su propia cuenta. Las claves se guardan solo en este navegador y viajan
           directamente al proveedor; Xess no tiene servidor que las vea.
         </p>
+
+        <section className="conn">
+          <div className="conn-head">
+            <h3>ChatGPT (tu plan)</h3>
+            {app?.chatgpt.signedIn && models.chatgpt.status === 'ready' && (
+              <span className="badge ok">Conectado · {models.chatgpt.list.length} modelos</span>
+            )}
+            {models.chatgpt.status === 'loading' && <span className="badge">Comprobando…</span>}
+            {models.chatgpt.status === 'error' && <span className="badge bad">Error</span>}
+          </div>
+          {models.chatgpt.status === 'error' && <p className="error-text">{models.chatgpt.error}</p>}
+          {!app ? (
+            <p className="muted small">
+              Usar tu plan de ChatGPT (Go, Plus, Pro o Business) solo es posible en la app local de
+              Xess: OpenAI exige que el inicio de sesión vuelva a tu propio ordenador. En esta web
+              puedes usar una clave API.
+            </p>
+          ) : app.chatgpt.signedIn ? (
+            <>
+              {app.chatgpt.email && <p className="muted small">Sesión de {app.chatgpt.email}</p>}
+              <button onClick={onChatgptLogout}>Cerrar sesión</button>
+            </>
+          ) : (
+            <>
+              <a className="button primary" href="/auth/chatgpt/login">
+                Continuar con ChatGPT
+              </a>
+              <p className="muted small">
+                El consumo sale de tu plan. No se comparten tus conversaciones ni tu memoria, y
+                puedes desconectar Xess desde los ajustes de ChatGPT.
+              </p>
+            </>
+          )}
+        </section>
 
         {KEYED.map((id) => {
           const p = PROVIDERS[id]
@@ -84,6 +120,12 @@ export function Connections({ keys, models, onConnect, onDisconnect, onClose }: 
                   <a className="small" href={p.keyUrl} target="_blank" rel="noreferrer">
                     Crear una clave ↗
                   </a>
+                  {id === 'anthropic' && (
+                    <p className="muted small">
+                      Anthropic no permite que apps de terceros inicien sesión con tu suscripción de
+                      Claude, así que aquí solo vale la clave API (o Claude a través de OpenRouter).
+                    </p>
+                  )}
                 </>
               )}
             </section>

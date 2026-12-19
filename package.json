@@ -5,7 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:web": "XESS_WEB=1 vite",
     "build": "tsc -b && vite build",
+    "app": "node server/index.js",
+    "start": "npm run build && node server/index.js",
     "lint": "oxlint",
     "preview": "vite preview"
   },
@@ -24,5 +27,10 @@
     "oxlint": "^1.97.0",
     "typescript": "~7.0.2",
     "vite": "^8.4.3"
+  },
+  "license": "MIT",
+  "description": "Ajedrez contra modelos de IA, en web y como app local",
+  "bin": {
+    "xess": "server/index.js"
   }
 }

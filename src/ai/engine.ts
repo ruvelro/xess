@@ -44,7 +44,7 @@ function numbered(history: string[]) {
 }
 
 /** Intenta aplicar lo que haya escrito el modelo, en SAN o en coordenadas (e2e4). */
-function tryMove(fen: string, raw: string): string | null {
+export function tryMove(fen: string, raw: string): string | null {
   const text = raw.replace(/[*`"'.,;!?]+$/g, '').replace(/^[*`"']+/, '')
   const chess = new Chess(fen)
   try {

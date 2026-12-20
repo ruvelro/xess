@@ -239,6 +239,8 @@ export function createHandler({ port }) {
   const game = new Chess()
   let version = 0
   const listeners = new Set()
+  // Quién ha reclamado cada color: solo quien tenga la ficha puede mover esas piezas.
+  const seats = { white: null, black: null }
 
   function gameState() {
     let status = 'playing'
@@ -254,6 +256,7 @@ export function createHandler({ port }) {
       status,
       legalMoves: game.moves(),
       board: game.ascii(),
+      seats: { white: seats.white?.name ?? null, black: seats.black?.name ?? null },
     }
   }
 
@@ -282,21 +285,53 @@ export function createHandler({ port }) {
     })
   }
 
-  function applyMove(text) {
+  /** Ocupa un color libre y devuelve la ficha que hay que presentar para moverlo. */
+  function joinSeat(color, name) {
+    if (color !== 'white' && color !== 'black') return { error: 'color' }
+    if (seats[color]) return { error: 'taken', name: seats[color].name }
+    const label = String(name ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 40) || 'Agente'
+    seats[color] = { name: label, token: randomBytes(12).toString('hex') }
+    changed()
+    return { seat: seats[color].token, color }
+  }
+
+  const seatOf = (token) => ['white', 'black'].find((c) => token && seats[c]?.token === token) ?? null
+
+  function releaseSeat(color) {
+    if (!seats[color]) return false
+    seats[color] = null
+    changed()
+    return true
+  }
+
+  /** Devuelve 'ok', 'illegal' o 'seat' (el color que mueve está reclamado y la ficha no es la suya). */
+  function applyMove(text, token) {
+    const turn = game.turn() === 'w' ? 'white' : 'black'
+    if (seats[turn] && seats[turn].token !== token) return 'seat'
     try {
       const uci = /^([a-h][1-8])-?([a-h][1-8])=?([qrbn])?$/i.exec(text.trim())
       if (uci) game.move({ from: uci[1].toLowerCase(), to: uci[2].toLowerCase(), promotion: uci[3]?.toLowerCase() })
       else game.move(text.trim())
     } catch {
-      return false
+      return 'illegal'
     }
     changed()
-    return true
+    return 'ok'
   }
 
   const backend = {
     state: async () => gameState(),
-    move: async (text) => (applyMove(text) ? { state: gameState() } : { error: true, state: gameState() }),
+    move: async (text, token) => {
+      const result = applyMove(text, token)
+      return result === 'ok' ? { state: gameState() } : { error: result, state: gameState() }
+    },
+    join: async (color, name) => ({ ...joinSeat(color, name), state: gameState() }),
+    leave: async (token) => {
+      const color = seatOf(token)
+      if (color) releaseSeat(color)
+      return { color, state: gameState() }
+    },
+    seat: async (token) => seatOf(token),
     reset: async () => {
       game.reset()
       changed()
@@ -337,9 +372,14 @@ export function createHandler({ port }) {
   }
 
   async function move(req, res) {
-    const { move: text } = await readJson(req)
+    const { move: text, seat } = await readJson(req)
     if (typeof text !== 'string') return json(res, 400, { error: 'Falta "move", por ejemplo {"move":"e4"}.' })
-    if (!applyMove(text)) return json(res, 400, { error: `"${text}" no es legal ahora.`, ...gameState() })
+    const result = applyMove(text, seat)
+    if (result === 'seat') {
+      const state = gameState()
+      return json(res, 403, { error: `Las ${state.turn === 'white' ? 'blancas' : 'negras'} las lleva ${state.seats[state.turn]}: solo quien tiene su ficha puede moverlas.`, code: 'seat', ...state })
+    }
+    if (result === 'illegal') return json(res, 400, { error: `"${text}" no es legal ahora.`, code: 'illegal', ...gameState() })
     json(res, 200, gameState())
   }
 
@@ -380,6 +420,24 @@ export function createHandler({ port }) {
       }
       else if (path === '/api/game/events') events(req, res)
       else if (path === '/api/game/move' && post) await move(req, res)
+      else if (path === '/api/game/join' && post) {
+        const { color, name } = await readJson(req)
+        const joined = joinSeat(color, name)
+        if (joined.error === 'color') json(res, 400, { error: 'Indica "color": "white" o "black".', code: 'color' })
+        else if (joined.error) json(res, 409, { error: `Ese color ya lo lleva ${joined.name}.`, code: 'taken', ...gameState() })
+        else json(res, 200, { seat: joined.seat, color, ...gameState() })
+      } else if (path === '/api/game/leave' && post) {
+        const color = seatOf((await readJson(req)).seat)
+        if (color) releaseSeat(color)
+        json(res, 200, { color, ...gameState() })
+      } else if (path === '/api/game/seat' && post) {
+        json(res, 200, { color: seatOf((await readJson(req)).seat) })
+      } else if (path === '/api/game/release' && post) {
+        // Lo usa la persona desde la página para echar a un agente que ya no está.
+        const { color } = await readJson(req)
+        if (color === 'white' || color === 'black') releaseSeat(color)
+        json(res, 200, gameState())
+      }
       else if (path === '/api/game/undo' && post) {
         if (game.undo()) changed()
         json(res, 200, gameState())

@@ -14,6 +14,7 @@ function describe(state, note = '') {
     over
       ? `Game over: ${state.status}${state.status === 'checkmate' ? ` (${state.turn === 'white' ? 'black' : 'white'} wins)` : ''}.`
       : `Turn: ${state.turn}${state.check ? ' (in check)' : ''}.`,
+    `Players: white = ${state.seats?.white ?? 'unclaimed'}, black = ${state.seats?.black ?? 'unclaimed'}.`,
     `Moves so far: ${numbered(state.moves)}`,
     `FEN: ${state.fen}`,
     `Board (white at the bottom, uppercase = white):\n${state.board}`,
@@ -25,14 +26,15 @@ function describe(state, note = '') {
 const color = z.enum(['white', 'black']).describe('The side you are playing.')
 
 /**
- * @param backend acceso a la partida: `state()`, `move(text)`, `reset()` y `wait(color, seconds)`.
+ * @param backend acceso a la partida: `state()`, `join(color, name)`, `seat(token)`, `move(text, token)`,
+ *   `leave(token)`, `reset()` y `wait(color, seconds)`.
  */
 export function buildMcpServer(backend) {
   const server = new McpServer(
     { name: 'xess', version: '0.1.0' },
     {
       instructions:
-        'Xess is a chess board shared with a person watching in a browser and possibly another assistant playing the other side. Ask which color you play if you were not told. On each of your turns: call wait_for_turn with your color, read the position, then call make_move. Keep going until the game is over.',
+        'Xess is a chess board shared with a person watching in a browser and possibly another assistant playing the other side. Ask which color you play if you were not told. First call join_game once to claim that color; it returns a seat token that only you hold. Then, on each of your turns: call wait_for_turn with your color, read the position, and call make_move with your seat token. Keep going until the game is over. Never claim or play the other color.',
     },
   )
 
@@ -48,21 +50,59 @@ export function buildMcpServer(backend) {
   )
 
   server.registerTool(
+    'join_game',
+    {
+      title: 'Reclamar color',
+      description:
+        'Claim a color in the shared chess game before playing. Returns a seat token: keep it and pass it to make_move. Fails if that color is already claimed by someone else; then tell the person instead of taking the other color.',
+      inputSchema: {
+        color,
+        name: z.string().max(40).describe('Who you are, shown next to the board, e.g. "Claude" or "ChatGPT".'),
+      },
+    },
+    async ({ color: mine, name }) => {
+      const joined = await backend.join(mine, name)
+      if (joined.error) {
+        return { ...describe(joined.state, `${mine} is already claimed by ${joined.name ?? 'another player'}. Tell the person; they can free the seat from the page.`), isError: true }
+      }
+      return describe(joined.state, `You play ${mine}. Your seat token is ${joined.seat} — pass it as "seat" to make_move and do not share it.`)
+    },
+  )
+
+  server.registerTool(
     'make_move',
     {
       title: 'Mover',
       description:
-        'Play a move for your color in the shared chess game. Use standard algebraic notation ("Nf3", "exd5", "O-O", "e8=Q") or coordinates ("g1f3"). Fails if it is not your turn or the move is illegal; the reply then lists the legal moves.',
-      inputSchema: { color, move: z.string().describe('The move, e.g. "Nf3".') },
+        'Play a move for the color you claimed with join_game. Use standard algebraic notation ("Nf3", "exd5", "O-O", "e8=Q") or coordinates ("g1f3"). Fails if it is not your turn or the move is illegal; the reply then lists the legal moves.',
+      inputSchema: {
+        seat: z.string().describe('The seat token join_game gave you.'),
+        move: z.string().describe('The move, e.g. "Nf3".'),
+      },
     },
-    async ({ color: mine, move }) => {
+    async ({ seat, move }) => {
+      const mine = await backend.seat(seat)
       const before = await backend.state()
+      if (!mine) return { ...describe(before, 'That seat token is not valid (the seat may have been freed). Call join_game to claim your color.'), isError: true }
       if (before.status === 'playing' && before.turn !== mine) {
         return { ...describe(before, `It is ${before.turn}'s turn, not yours. Call wait_for_turn first.`), isError: true }
       }
-      const result = await backend.move(move)
+      const result = await backend.move(move, seat)
       if (result.error) return { ...describe(result.state, `"${move}" is not legal in this position.`), isError: true }
       return describe(result.state, `Played ${result.state.moves.at(-1)}.`)
+    },
+  )
+
+  server.registerTool(
+    'leave_game',
+    {
+      title: 'Dejar el color',
+      description: 'Give up the color you claimed so someone else can take it. Only when the person asks you to stop playing.',
+      inputSchema: { seat: z.string().describe('The seat token join_game gave you.') },
+    },
+    async ({ seat }) => {
+      const left = await backend.leave(seat)
+      return describe(left.state, left.color ? `You no longer play ${left.color}.` : 'That seat token was not in use.')
     },
   )
 
@@ -108,10 +148,19 @@ export function httpBackend(base) {
   }
   return {
     state: () => call('/api/game'),
-    async move(text) {
-      const body = await call('/api/game/move', { move: text })
-      return body.error ? { error: body.error, state: body } : { state: body }
+    async move(text, seat) {
+      const body = await call('/api/game/move', { move: text, seat })
+      return body.error ? { error: body.code ?? 'illegal', state: body } : { state: body }
     },
+    async join(mine, name) {
+      const { seat, color: _color, error, code, ...state } = await call('/api/game/join', { color: mine, name })
+      return error ? { error: code, name: state.seats?.[mine], state } : { seat, color: mine, state }
+    },
+    async leave(seat) {
+      const { color: left, ...state } = await call('/api/game/leave', { seat })
+      return { color: left, state }
+    },
+    seat: async (seat) => (await call('/api/game/seat', { seat })).color,
     reset: () => call('/api/game/reset', {}),
     wait: (mine, seconds) => call(`/api/game/wait?color=${mine}&timeout=${seconds}`),
   }

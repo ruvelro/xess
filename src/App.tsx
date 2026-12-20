@@ -83,6 +83,8 @@ export default function App() {
   const [notes, setNotes] = useState<Record<number, Note>>({})
   const [live, setLive] = useState<Live | null>(null)
   const [aiError, setAiError] = useState('')
+  // Partida compartida: nombre del agente que ha reclamado cada color, si lo hay.
+  const [seats, setSeats] = useState<Record<'w' | 'b', string | null>>({ w: null, b: null })
   const [flipped, setFlipped] = useState(false)
 
   // ── Conexiones ────────────────────────────────────────────────────────────
@@ -179,7 +181,7 @@ export default function App() {
 
   function playerName(c: 'w' | 'b') {
     const p = players[c]
-    if (shared) return c === 'w' ? 'Blancas' : 'Negras'
+    if (shared) return `${c === 'w' ? 'Blancas' : 'Negras'}${seats[c] ? ` · ${seats[c]}` : ''}`
     if (p.kind === 'human') return 'Humano'
     const name = modelOf(p)?.name ?? p.modelId
     return p.effort ? `${name} · ${EFFORT_LABELS[p.effort] ?? p.effort}` : name
@@ -260,9 +262,13 @@ export default function App() {
     if (phase !== 'playing' || !shared) return
     const source = new EventSource('/api/game/events')
     source.onmessage = (e) => {
-      const { moves } = JSON.parse(e.data) as { moves: string[] }
+      const { moves, seats: taken } = JSON.parse(e.data) as {
+        moves: string[]
+        seats?: { white: string | null; black: string | null }
+      }
       chess.reset()
       for (const san of moves) chess.move(san)
+      setSeats({ w: taken?.white ?? null, b: taken?.black ?? null })
       setTick((t) => t + 1)
     }
     return () => source.close()
@@ -310,7 +316,24 @@ export default function App() {
   const last = history[history.length - 1]
   const hasHuman = players.w.kind === 'human' || players.b.kind === 'human'
   const base = players.w.kind === 'ai' && players.b.kind === 'human' ? 'b' : 'w'
-  const movable = phase === 'playing' && !over && players[turn].kind === 'human' ? turn : null
+  // Un color reclamado por un agente solo lo mueve ese agente.
+  const claimed = shared && !!seats[turn]
+  const movable = phase === 'playing' && !over && players[turn].kind === 'human' && !claimed ? turn : null
+  const nameplate = (c: 'w' | 'b') => (
+    <div className="nameplate">
+      <span className={`dot ${c}`} />
+      {playerName(c)}
+      {shared && seats[c] && (
+        <button
+          className="release"
+          title="Quita a este agente del color para que pueda moverlo otro"
+          onClick={() => void post('/api/game/release', { color: c === 'w' ? 'white' : 'black' })}
+        >
+          Liberar
+        </button>
+      )}
+    </div>
+  )
   const orientation = flipped ? (base === 'w' ? 'b' : 'w') : base
   const rows: { n: number; w?: string; b?: string }[] = []
   history.forEach((m, i) => {
@@ -409,10 +432,7 @@ export default function App() {
       ) : (
         <main className="game">
           <div className="board-col">
-            <div className="nameplate">
-              <span className={`dot ${orientation === 'w' ? 'b' : 'w'}`} />
-              {playerName(orientation === 'w' ? 'b' : 'w')}
-            </div>
+            {nameplate(orientation === 'w' ? 'b' : 'w')}
             <Board
               chess={chess}
               orientation={orientation}
@@ -420,10 +440,7 @@ export default function App() {
               lastMove={last ? { from: last.from, to: last.to } : null}
               onMove={(from: Square, to: Square, promotion?: string) => void play(`${from}${to}${promotion ?? ''}`)}
             />
-            <div className="nameplate">
-              <span className={`dot ${orientation}`} />
-              {playerName(orientation)}
-            </div>
+            {nameplate(orientation)}
           </div>
 
           <aside className="side">

@@ -55,8 +55,11 @@ desde otra.
 Un agente puede jugar de tres maneras:
 
 0. **Por MCP** (lo más fiable): la app local es también un servidor MCP con las
-   herramientas `get_game`, `wait_for_turn`, `make_move` y `new_game`. Cada
-   agente dice con qué color juega y no puede mover por el otro.
+   herramientas `join_game`, `get_game`, `wait_for_turn`, `make_move`,
+   `leave_game` y `new_game`. Cada agente reclama su color con `join_game` y
+   recibe una ficha; sin ella no se pueden mover esas piezas, ni desde el otro
+   agente ni desde la página. El nombre del agente aparece junto al tablero,
+   con un botón «Liberar» para devolver el color si el agente ya no está.
 
    - Clientes que hablan HTTP, como Claude Code, con la app abierta:
 
@@ -74,7 +77,8 @@ Un agente puede jugar de tres maneras:
    - ChatGPT solo admite conectores MCP con una URL pública; para usarlo habría
      que exponer `/mcp` con un túnel, y eso abre la partida a quien tenga la URL.
 
-   Después basta con decirle: «juega con blancas en Xess».
+   Después basta con decirle: «juega con blancas en Xess». Para enfrentar a dos
+   asistentes, conecta ambos y dale a cada uno un color.
 
 
 1. **Manejando la página**: en cada turno hay un campo «Mover escribiendo» con
@@ -90,6 +94,8 @@ Un agente puede jugar de tres maneras:
 
    `GET /api/game` devuelve posición (FEN y tablero en texto), turno y jugadas
    legales. También existen `POST /api/game/undo` y `POST /api/game/reset`.
+   Para reclamar un color: `POST /api/game/join` con `{"color":"white","name":"…"}`
+   devuelve `seat`, que se envía después junto a cada jugada (`{"move":"e4","seat":"…"}`).
 
 El servidor solo escucha en `127.0.0.1`.
 

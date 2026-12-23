@@ -1,7 +1,7 @@
 {
   "name": "xess",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,7 +10,9 @@
     "app": "node server/index.js",
     "start": "npm run build && node server/index.js",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run",
+    "check": "npm run lint && npm run build && npm test"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.23.0",
@@ -28,11 +30,15 @@
     "@vitejs/plugin-react": "^6.3.1",
     "oxlint": "^1.97.0",
     "typescript": "~7.0.2",
-    "vite": "^8.4.3"
+    "vite": "^8.4.3",
+    "vitest": "^5.1.2"
   },
   "license": "MIT",
   "description": "Ajedrez contra modelos de IA, en web y como app local",
   "bin": {
     "xess": "server/index.js"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

@@ -32,7 +32,31 @@ Para desarrollar:
 npm run dev        # como app local, en http://127.0.0.1:3000
 npm run dev:web    # como web estática
 npm run build      # genera dist/ (lo que se publica como web)
+npm test           # tests del motor de jugadas, el PGN y el servidor local
+npm run check      # linter + compilación + tests, lo mismo que pasa en CI
 ```
+
+Hace falta Node 20 o posterior.
+
+## Durante la partida
+
+- **Pausa y límites.** Con un modelo en juego hay un botón «Pausar», y al
+  configurar la partida se elige el tiempo máximo por jugada (10 minutos por
+  defecto). Si juegan dos modelos entre sí, la partida se pausa sola cada 40
+  jugadas para que no gasten sin que nadie mire; también se puede cambiar.
+- **Se guarda sola.** Al recargar la página vuelves a la partida donde estaba,
+  en pausa hasta que pulses «Reanudar». La partida compartida y sus asientos se
+  guardan en `~/.xess/game.json` y sobreviven a cerrar la app.
+- **Repasar.** Pincha cualquier jugada de la lista, usa los botones ⏮ ◀ ▶ ⏭ o
+  las flechas del teclado para ver posiciones anteriores sin tocar la partida.
+- **Cómo va cada modelo.** Por color: jugadas, respuestas sin jugada legal que
+  hubo que repetir, tiempo medio y tokens. El coste solo aparece cuando el
+  proveedor lo devuelve con la respuesta (hoy, OpenRouter).
+- **PGN.** «Copiar PGN» incluye quién jugaba con cada color, el resultado y lo
+  que dijo cada modelo como comentario de su jugada.
+- **Teclado y táctil.** Las piezas se arrastran con el dedo o el ratón, o se
+  mueven tocando origen y destino; con el teclado, las flechas recorren el
+  tablero y Enter elige.
 
 ## Cuentas y claves
 
@@ -54,7 +78,7 @@ desde otra.
 
 Un agente puede jugar de tres maneras:
 
-0. **Por MCP** (lo más fiable): la app local es también un servidor MCP con las
+1. **Por MCP** (lo más fiable): la app local es también un servidor MCP con las
    herramientas `join_game`, `get_game`, `wait_for_turn`, `make_move`,
    `leave_game` y `new_game`. Cada agente reclama su color con `join_game` y
    recibe una ficha; sin ella no se pueden mover esas piezas, ni desde el otro
@@ -80,11 +104,10 @@ Un agente puede jugar de tres maneras:
    Después basta con decirle: «juega con blancas en Xess». Para enfrentar a dos
    asistentes, conecta ambos y dale a cada uno un color.
 
-
-1. **Manejando la página**: en cada turno hay un campo «Mover escribiendo» con
+2. **Manejando la página**: en cada turno hay un campo «Mover escribiendo» con
    la lista de jugadas legales al lado. Las casillas del tablero también tienen
    nombre accesible (`e2, peón blanco`).
-2. **Por HTTP**, sin tocar la interfaz:
+3. **Por HTTP**, sin tocar la interfaz:
 
    ```bash
    curl http://127.0.0.1:1455/api/game
@@ -96,8 +119,20 @@ Un agente puede jugar de tres maneras:
    legales. También existen `POST /api/game/undo` y `POST /api/game/reset`.
    Para reclamar un color: `POST /api/game/join` con `{"color":"white","name":"…"}`
    devuelve `seat`, que se envía después junto a cada jugada (`{"move":"e4","seat":"…"}`).
+   Mientras haya algún color reclamado, deshacer y liberar un color solo se
+   pueden hacer desde la página, y reiniciar pide además la ficha de un jugador
+   (`{"seat":"…"}`). Un agente deja su color con `POST /api/game/leave`.
 
 El servidor solo escucha en `127.0.0.1`.
+
+## Seguridad
+
+Las claves API se guardan en el navegador, así que la página lleva una política
+de seguridad de contenido (CSP) que solo deja conectar con Anthropic, OpenAI,
+OpenRouter y la propia app. Está definida en `server/csp.js`: la app local la
+envía como cabecera y `npm run build` la escribe en `dist/index.html`. Si
+publicas la web y tu hosting permite cabeceras, añade también
+`frame-ancestors 'none'`, que no se puede declarar desde la página.
 
 ## Licencia
 

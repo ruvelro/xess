@@ -1,16 +1,10 @@
-import OpenAI from 'openai'
-import type { ModelInfo, Provider } from './types'
+import type { ModelInfo, Provider, Usage } from './types'
 
 const BASE = 'https://openrouter.ai/api/v1'
 const EFFORTS = ['low', 'medium', 'high', 'xhigh']
-const VERIFIER_KEY = 'xess.openrouter.verifier'
 
 export const openrouterProvider: Provider = {
   id: 'openrouter',
-  label: 'OpenRouter',
-  needsKey: true,
-  keyHint: 'sk-or-…',
-  keyUrl: 'https://openrouter.ai/settings/keys',
 
   async listModels(apiKey) {
     // Comprueba la clave antes de dar la conexión por buena.
@@ -31,7 +25,10 @@ export const openrouterProvider: Provider = {
       .sort((a, b) => a.name.localeCompare(b.name))
   },
 
-  startSession({ apiKey, model, effort, system, signal }) {
+  async startSession({ apiKey, model, effort, system, signal }) {
+    // La lista de modelos no necesita el SDK; se descarga al empezar a jugar.
+    const { default: OpenAI } = await import('openai')
+    const usage: Usage = { input: 0, output: 0 }
     const client = new OpenAI({
       apiKey,
       baseURL: BASE,
@@ -42,6 +39,7 @@ export const openrouterProvider: Provider = {
       { role: 'system', content: system },
     ]
     return {
+      usage,
       async send(userText, cb) {
         messages.push({ role: 'user', content: userText })
         const stream = await client.chat.completions.create(
@@ -49,6 +47,7 @@ export const openrouterProvider: Provider = {
             model: model.id,
             messages,
             stream: true,
+            stream_options: { include_usage: true },
             // `reasoning` es un parámetro propio de OpenRouter.
             ...(effort ? ({ reasoning: { effort } } as object) : {}),
           },
@@ -56,6 +55,13 @@ export const openrouterProvider: Provider = {
         )
         let text = ''
         for await (const chunk of stream) {
+          // El último fragmento trae el consumo; OpenRouter añade además el coste en dólares.
+          const spent = chunk.usage as { prompt_tokens?: number; completion_tokens?: number; cost?: number } | null | undefined
+          if (spent) {
+            usage.input += spent.prompt_tokens ?? 0
+            usage.output += spent.completion_tokens ?? 0
+            if (typeof spent.cost === 'number') usage.cost = (usage.cost ?? 0) + spent.cost
+          }
           const delta = chunk.choices[0]?.delta as
             | { content?: string | null; reasoning?: string | null }
             | undefined
@@ -70,45 +76,4 @@ export const openrouterProvider: Provider = {
       },
     }
   },
-}
-
-// ── OAuth (PKCE) ────────────────────────────────────────────────────────────
-
-function base64url(bytes: Uint8Array) {
-  return btoa(String.fromCharCode(...bytes))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '')
-}
-
-/** Lleva al jugador a OpenRouter para que autorice la app con su cuenta. */
-export async function startOpenRouterLogin() {
-  const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)))
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))
-  sessionStorage.setItem(VERIFIER_KEY, verifier)
-  const params = new URLSearchParams({
-    callback_url: location.origin + location.pathname,
-    code_challenge: base64url(new Uint8Array(digest)),
-    code_challenge_method: 'S256',
-  })
-  location.href = `https://openrouter.ai/auth?${params}`
-}
-
-/** Si volvemos de OpenRouter con un código, lo canjea por una clave del usuario. */
-export async function finishOpenRouterLogin(): Promise<string | null> {
-  const url = new URL(location.href)
-  const code = url.searchParams.get('code')
-  const verifier = sessionStorage.getItem(VERIFIER_KEY)
-  if (!code || !verifier) return null
-  sessionStorage.removeItem(VERIFIER_KEY)
-  url.searchParams.delete('code')
-  history.replaceState(null, '', url.pathname + url.search)
-  const res = await fetch(`${BASE}/auth/keys`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code, code_verifier: verifier, code_challenge_method: 'S256' }),
-  })
-  if (!res.ok) throw new Error(`OpenRouter rechazó la autorización (${res.status}).`)
-  const { key } = (await res.json()) as { key: string }
-  return key
 }

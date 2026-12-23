@@ -1,6 +1,6 @@
 import { Chess } from 'chess.js'
-import { PROVIDERS } from './index'
-import type { ModelInfo } from './types'
+import { loadProvider } from './index'
+import type { ModelInfo, MoveSession, SessionOptions, Usage } from './types'
 
 const MAX_ATTEMPTS = 3
 
@@ -15,12 +15,15 @@ export interface MoveRequest {
   onThinking: (delta: string) => void
   onText: (delta: string) => void
   onAttempt: (n: number) => void
+  /** Para pruebas: sustituye al proveedor del modelo. */
+  startSession?: (opts: SessionOptions) => MoveSession | Promise<MoveSession>
 }
 
 export interface MoveResult {
   san: string
   comment: string
   attempts: number
+  usage: Usage
 }
 
 function systemPrompt(color: 'white' | 'black') {
@@ -63,8 +66,9 @@ export function tryMove(fen: string, raw: string): string | null {
   return null
 }
 
-function parseReply(reply: string) {
-  const matches = [...reply.matchAll(/MOVE:\s*\**\s*([^\s*]+)/gi)]
+export function parseReply(reply: string) {
+  // Entre la etiqueta y la jugada puede haber espacios y marcas de negrita o código.
+  const matches = [...reply.matchAll(/MOVE:[\s*`_]*([^\s*`_]+)/gi)]
   const last = matches[matches.length - 1]
   if (!last) return { raw: null, comment: reply.trim() }
   return { raw: last[1], comment: reply.slice(0, last.index).trim() }
@@ -74,7 +78,8 @@ export async function requestMove(req: MoveRequest): Promise<MoveResult> {
   const chess = new Chess(req.fen)
   const color = chess.turn() === 'w' ? 'white' : 'black'
   const legal = chess.moves()
-  const session = PROVIDERS[req.model.provider].startSession({
+  const startSession = req.startSession ?? (await loadProvider(req.model.provider)).startSession
+  const session = await startSession({
     apiKey: req.apiKey,
     model: req.model,
     effort: req.effort,
@@ -97,7 +102,7 @@ export async function requestMove(req: MoveRequest): Promise<MoveResult> {
     const reply = await session.send(prompt, { onThinking: req.onThinking, onText: req.onText })
     const { raw, comment } = parseReply(reply)
     const san = raw ? tryMove(req.fen, raw) : null
-    if (san) return { san, comment, attempts: attempt }
+    if (san) return { san, comment, attempts: attempt, usage: { ...session.usage } }
     prompt = raw
       ? `"${raw}" is not a legal move in this position. The legal moves are: ${legal.join(', ')}. Choose one of them and end with the line "MOVE: <your move>".`
       : `I could not find the "MOVE: <your move>" line in your reply. Please answer again and end with it. The legal moves are: ${legal.join(', ')}.`

@@ -1,7 +1,11 @@
 // Herramientas MCP para que un asistente (Claude, ChatGPT u otro cliente MCP)
 // juegue la partida compartida sin manejar la página.
+import { createRequire } from 'node:module'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+
+// Una sola versión: la del paquete.
+const { version } = createRequire(import.meta.url)('../package.json')
 
 function numbered(moves) {
   return moves.map((san, i) => (i % 2 === 0 ? `${i / 2 + 1}. ${san}` : san)).join(' ') || '(none yet)'
@@ -27,11 +31,11 @@ const color = z.enum(['white', 'black']).describe('The side you are playing.')
 
 /**
  * @param backend acceso a la partida: `state()`, `join(color, name)`, `seat(token)`, `move(text, token)`,
- *   `leave(token)`, `reset()` y `wait(color, seconds)`.
+ *   `leave(token)`, `reset(token)` y `wait(color, seconds)`.
  */
 export function buildMcpServer(backend) {
   const server = new McpServer(
-    { name: 'xess', version: '0.1.0' },
+    { name: 'xess', version },
     {
       instructions:
         'Xess is a chess board shared with a person watching in a browser and possibly another assistant playing the other side. Ask which color you play if you were not told. First call join_game once to claim that color; it returns a seat token that only you hold. Then, on each of your turns: call wait_for_turn with your color, read the position, and call make_move with your seat token. Keep going until the game is over. Never claim or play the other color.',
@@ -131,10 +135,18 @@ export function buildMcpServer(backend) {
     {
       title: 'Partida nueva',
       description: 'Discard the current shared game and set up the starting position. Only do this when the person asks for a new game.',
-      inputSchema: {},
+      inputSchema: {
+        seat: z.string().optional().describe('Your seat token from join_game. Required once any color is claimed.'),
+      },
       annotations: { destructiveHint: true },
     },
-    async () => describe(await backend.reset(), 'New game started.'),
+    async ({ seat }) => {
+      const result = await backend.reset(seat)
+      if (result.error) {
+        return { ...describe(result.state, 'A color is claimed, so starting a new game needs the seat token of a player. Pass yours, or ask the person to restart from the page.'), isError: true }
+      }
+      return describe(result.state, 'New game started.')
+    },
   )
 
   return server
@@ -161,7 +173,10 @@ export function httpBackend(base) {
       return { color: left, state }
     },
     seat: async (seat) => (await call('/api/game/seat', { seat })).color,
-    reset: () => call('/api/game/reset', {}),
+    async reset(seat) {
+      const body = await call('/api/game/reset', { seat })
+      return body.error ? { error: body.code ?? 'seat', state: body } : { state: body }
+    },
     wait: (mine, seconds) => call(`/api/game/wait?color=${mine}&timeout=${seconds}`),
   }
 }

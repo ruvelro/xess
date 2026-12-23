@@ -1,165 +1,70 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Chess, type Square } from 'chess.js'
-import { EFFORT_LABELS, PROVIDERS, PROVIDER_ORDER, type ModelInfo, type ProviderId } from './ai'
-import { requestMove, tryMove } from './ai/engine'
-import { finishOpenRouterLogin } from './ai/openrouter'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import type { Square } from 'chess.js'
+import { EFFORT_LABELS, PROVIDERS } from './ai'
 import { Board } from './components/Board'
 import { Connections } from './components/Connections'
+import { ModelFeed } from './components/ModelFeed'
 import { MoveInput } from './components/MoveInput'
+import { MoveList } from './components/MoveList'
 import { PlayerSetup } from './components/PlayerSetup'
-import { loadKeys, loadSetup, saveKeys, saveSetup, type Keys, type PlayerConfig, type Setup } from './store'
+import { buildPgn, replay, statusText, type Color } from './game'
+import { useConnections } from './hooks/useConnections'
+import { useLocalGame } from './hooks/useLocalGame'
+import { useSharedGame } from './hooks/useSharedGame'
+import { loadGame, loadSetup, saveSetup, type PlayerConfig, type Setup } from './store'
 
-interface ProviderModels {
-  status: 'idle' | 'loading' | 'ready' | 'error'
-  list: ModelInfo[]
-  error?: string
-}
-export type ModelsState = Record<ProviderId, ProviderModels>
-
-interface Note {
-  comment: string
-  thinking: string
-  seconds: number
-  attempts: number
-}
-
-interface Live {
-  thinking: string
-  text: string
-  attempt: number
-  startedAt: number
-}
-
-const idle: ProviderModels = { status: 'idle', list: [] }
 const HUMAN: PlayerConfig = { kind: 'human' }
+const HUMANS: Record<Color, PlayerConfig> = { w: HUMAN, b: HUMAN }
+const COLORS = ['w', 'b'] as const
 
-/** Lo que responde la app local; en la web estática no existe y queda en null. */
-export interface AppInfo {
-  chatgpt: { signedIn: boolean; email: string | null }
-}
+// Al volver del inicio de sesión de ChatGPT la dirección trae el resultado; se lee una vez y se limpia.
+const startUrl = new URL(location.href)
+const CHATGPT_ERROR = startUrl.searchParams.get('chatgpt_error')
+const CHATGPT_RETURN = startUrl.searchParams.has('chatgpt')
+if (CHATGPT_ERROR || CHATGPT_RETURN) history.replaceState(null, '', startUrl.pathname)
 
-const post = (path: string, body: unknown = {}) =>
-  fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-
-function describeError(err: unknown): string {
-  const { status, code } = (err ?? {}) as { status?: number; code?: string }
-  if (code === 'subscription_sharing_usage_limit_exceeded')
-    return 'Has agotado el límite de tu plan de ChatGPT para esta app. Puedes revisarlo en chatgpt.com/settings/usage.'
-  if (code === 'subscription_sharing_user_not_eligible')
-    return 'Tu plan de ChatGPT no incluye el uso desde otras apps.'
-  if (status === 401 || status === 403) return 'El proveedor ha rechazado la clave. Revísala en Conexiones.'
-  if (status === 429) return 'Has alcanzado el límite de uso o no queda saldo en la cuenta.'
-  if (status === 404) return 'Tu cuenta no tiene acceso a este modelo.'
-  return err instanceof Error ? err.message : String(err)
-}
+const TIME_LIMITS = [
+  [0, 'Sin límite'],
+  [60, '1 minuto'],
+  [180, '3 minutos'],
+  [300, '5 minutos'],
+  [600, '10 minutos'],
+  [1800, '30 minutos'],
+] as const
+const PAUSE_EVERY = [
+  [0, 'Nunca'],
+  [10, 'Cada 10 jugadas'],
+  [20, 'Cada 20 jugadas'],
+  [40, 'Cada 40 jugadas'],
+  [80, 'Cada 80 jugadas'],
+] as const
 
 function Elapsed({ since }: { since: number }) {
-  const [, force] = useState(0)
+  const [now, setNow] = useState(since)
   useEffect(() => {
-    const id = setInterval(() => force((n) => n + 1), 1000)
+    const id = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(id)
   }, [])
-  return <>{Math.floor((Date.now() - since) / 1000)} s</>
+  return <>{Math.max(0, Math.floor((now - since) / 1000))} s</>
 }
 
 export default function App() {
-  const [keys, setKeys] = useState<Keys>(loadKeys)
-  const [models, setModels] = useState<ModelsState>({
-    anthropic: idle,
-    openai: idle,
-    chatgpt: idle,
-    openrouter: idle,
-    local: idle,
-  })
   const [setup, setSetup] = useState<Setup>(loadSetup)
-  const [phase, setPhase] = useState<'setup' | 'playing'>('setup')
-  const [showConnections, setShowConnections] = useState(false)
-  const [notice, setNotice] = useState('')
-  const [app, setApp] = useState<AppInfo | null>(null)
-
-  const chessRef = useRef(new Chess())
-  const chess = chessRef.current
-  const [tick, setTick] = useState(0)
-  const [notes, setNotes] = useState<Record<number, Note>>({})
-  const [live, setLive] = useState<Live | null>(null)
-  const [aiError, setAiError] = useState('')
-  // Partida compartida: nombre del agente que ha reclamado cada color, si lo hay.
-  const [seats, setSeats] = useState<Record<'w' | 'b', string | null>>({ w: null, b: null })
-  const [flipped, setFlipped] = useState(false)
-
-  // ── Conexiones ────────────────────────────────────────────────────────────
-
-  const loadModels = useCallback(async (id: ProviderId, key: string) => {
-    setModels((m) => ({ ...m, [id]: { ...m[id], status: 'loading', error: undefined } }))
-    try {
-      const list = await PROVIDERS[id].listModels(key)
-      setModels((m) => ({ ...m, [id]: { status: 'ready', list } }))
-      return true
-    } catch (err) {
-      setModels((m) => ({ ...m, [id]: { status: 'error', list: [], error: describeError(err) } }))
-      return false
-    }
-  }, [])
-
-  const connect = useCallback(
-    async (id: ProviderId, key: string) => {
-      if (!(await loadModels(id, key))) return
-      setKeys((k) => {
-        const next = { ...k, [id]: key }
-        saveKeys(next)
-        return next
-      })
-    },
-    [loadModels],
+  const [notice, setNotice] = useState(CHATGPT_ERROR ? `ChatGPT: ${CHATGPT_ERROR}` : '')
+  const [showConnections, setShowConnections] = useState(CHATGPT_RETURN)
+  const openConnections = useCallback(() => setShowConnections(true), [])
+  // Si había una partida a medias, se vuelve a ella directamente.
+  const [phase, setPhase] = useState<'setup' | 'playing'>(() =>
+    !loadSetup().shared && loadGame()?.moves.length ? 'playing' : 'setup',
   )
+  const [flipped, setFlipped] = useState(false)
+  const [viewPly, setViewPly] = useState<number | null>(null)
+  const [copied, setCopied] = useState(false)
 
-  function disconnect(id: ProviderId) {
-    const next = { ...keys }
-    delete next[id]
-    saveKeys(next)
-    setKeys(next)
-    setModels((m) => ({ ...m, [id]: idle }))
-  }
-
-  useEffect(() => {
-    void loadModels('local', '')
-    for (const [id, key] of Object.entries(loadKeys())) {
-      if (key) void loadModels(id as ProviderId, key)
-    }
-    const url = new URL(location.href)
-    const chatgptError = url.searchParams.get('chatgpt_error')
-    if (chatgptError) setNotice(`ChatGPT: ${chatgptError}`)
-    if (url.searchParams.has('chatgpt')) setShowConnections(true)
-    if (chatgptError || url.searchParams.has('chatgpt')) window.history.replaceState(null, '', url.pathname)
-    fetch('/api/app')
-      .then((r) => r.json())
-      .then((info: AppInfo & { app?: boolean }) => {
-        if (!info.app) return
-        setApp(info)
-        if (info.chatgpt.signedIn) void loadModels('chatgpt', '')
-      })
-      .catch(() => {
-        /* web estática: no hay app local detrás */
-      })
-    finishOpenRouterLogin()
-      .then((key) => {
-        if (key) {
-          void connect('openrouter', key)
-          setShowConnections(true)
-        }
-      })
-      .catch((err) => setNotice(describeError(err)))
-  }, [loadModels, connect])
-
-  async function chatgptLogout() {
-    await post('/auth/chatgpt/logout')
-    setApp((a) => a && { chatgpt: { signedIn: false, email: null } })
-    setModels((m) => ({ ...m, chatgpt: idle }))
-  }
-
-  const connected = PROVIDER_ORDER.filter((id) => models[id].status === 'ready')
-
-  // ── Configuración ─────────────────────────────────────────────────────────
+  const { keys, models, app, appChecked, connected, connect, disconnect, chatgptLogout } = useConnections({
+    onNotice: setNotice,
+    onOpen: openConnections,
+  })
 
   function updateSetup(patch: Partial<Setup>) {
     const next = { ...setup, ...patch }
@@ -169,17 +74,48 @@ export default function App() {
 
   // En una partida compartida mueven quienes estén mirando (personas o agentes), no este navegador.
   const shared = !!app && setup.shared
-  const players: Record<'w' | 'b', PlayerConfig> = shared ? { w: HUMAN, b: HUMAN } : setup
+  const players: Record<Color, PlayerConfig> = shared ? HUMANS : setup
+  const local = useLocalGame({
+    active: phase === 'playing' && !shared,
+    players,
+    models,
+    keys,
+    giveLegalMoves: setup.giveLegalMoves,
+    maxSeconds: setup.maxSeconds,
+    pauseEvery: setup.pauseEvery,
+  })
+  const remote = useSharedGame(phase === 'playing' && shared, setNotice)
+  const game = shared ? remote : local
+  const { moves, chess } = game
+  const seats = remote.seats
+
+  // ── Configuración ─────────────────────────────────────────────────────────
 
   const modelOf = (p: PlayerConfig) =>
     p.kind === 'ai' ? models[p.provider].list.find((m) => m.id === p.modelId) : undefined
-  const ready = (['w', 'b'] as const).every((c) => players[c].kind === 'human' || modelOf(players[c]))
-  const loadingSaved = (['w', 'b'] as const).some((c) => {
+  const ready = COLORS.every((c) => players[c].kind === 'human' || modelOf(players[c]))
+  const bothAi = players.w.kind === 'ai' && players.b.kind === 'ai'
+  const loadingSaved = COLORS.some((c) => {
     const p = players[c]
-    return p.kind === 'ai' && ['idle', 'loading'].includes(models[p.provider].status) && !!keys[p.provider]
+    if (p.kind !== 'ai') return false
+    const status = models[p.provider].status
+    if (p.provider === 'chatgpt' && !appChecked) return true
+    return status === 'loading' || (status === 'idle' && !!keys[p.provider])
+  })
+  // Por qué no se puede empezar: un color tiene elegido un modelo que ahora no está al alcance.
+  const blocked = COLORS.flatMap((c) => {
+    const p = players[c]
+    if (p.kind !== 'ai' || modelOf(p) || loadingSaved) return []
+    const side = c === 'w' ? 'Las blancas' : 'Las negras'
+    const label = PROVIDERS[p.provider].label
+    if (p.provider === 'chatgpt' && !app)
+      return [`${side} tienen elegido ${label}, que solo funciona en la app local. Elige otro rival.`]
+    if (models[p.provider].status !== 'ready')
+      return [`${side} tienen elegido ${label}, que ahora no está conectado. Conéctalo en Conexiones o elige otro rival.`]
+    return [`${side} no tienen un modelo elegido, o el que tenían ya no está disponible.`]
   })
 
-  function playerName(c: 'w' | 'b') {
+  function playerName(c: Color) {
     const p = players[c]
     if (shared) return `${c === 'w' ? 'Blancas' : 'Negras'}${seats[c] ? ` · ${seats[c]}` : ''}`
     if (p.kind === 'human') return 'Humano'
@@ -189,137 +125,56 @@ export default function App() {
 
   // ── Partida ───────────────────────────────────────────────────────────────
 
-  function newGame() {
-    chess.reset()
-    setNotes({})
-    setAiError('')
-    setLive(null)
-    setFlipped(false)
-    setTick((t) => t + 1)
-  }
+  // Repaso: se puede mirar cualquier posición anterior sin tocar la partida.
+  const view = viewPly !== null && viewPly < moves.length ? viewPly : null
+  const shown = useMemo(() => (view === null ? chess : replay(moves, view)), [chess, moves, view])
+  const total = moves.length
+
+  useEffect(() => {
+    if (phase !== 'playing') return
+    function onKey(e: KeyboardEvent) {
+      if (e.altKey || e.ctrlKey || e.metaKey) return
+      // En el tablero las flechas mueven el foco entre casillas, y en un campo, el cursor.
+      if ((e.target as HTMLElement).closest?.('.board, input, select, textarea, dialog, [role="dialog"]')) return
+      const delta = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[e.key]
+      if (delta === undefined) return
+      e.preventDefault()
+      setViewPly((v) => {
+        const next = Math.max(0, (v !== null && v < total ? v : total) + delta)
+        return next >= total ? null : next
+      })
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [phase, total])
 
   const over = chess.isGameOver()
   const turn = chess.turn()
-  const aiToMove = phase === 'playing' && !over && players[turn].kind === 'ai'
-
-  useEffect(() => {
-    if (!aiToMove || aiError) return
-    const player = players[turn]
-    if (player.kind !== 'ai') return
-    const model = models[player.provider].list.find((m) => m.id === player.modelId)
-    if (!model) {
-      setAiError('El modelo elegido ya no está disponible.')
-      return
-    }
-    const ctrl = new AbortController()
-    const startedAt = Date.now()
-    const ply = chess.history().length
-    let thinking = ''
-    setLive({ thinking: '', text: '', attempt: 1, startedAt })
-
-    requestMove({
-      apiKey: keys[player.provider] ?? '',
-      model,
-      effort: player.effort,
-      fen: chess.fen(),
-      history: chess.history(),
-      giveLegalMoves: setup.giveLegalMoves,
-      signal: ctrl.signal,
-      onThinking: (d) => {
-        thinking += d
-        setLive((l) => l && { ...l, thinking: l.thinking + d })
-      },
-      onText: (d) => setLive((l) => l && { ...l, text: l.text + d }),
-      onAttempt: (attempt) => setLive((l) => l && { ...l, attempt, text: '' }),
-    })
-      .then((res) => {
-        if (ctrl.signal.aborted) return
-        chess.move(res.san)
-        setNotes((n) => ({
-          ...n,
-          [ply]: {
-            comment: res.comment,
-            thinking,
-            seconds: Math.round((Date.now() - startedAt) / 1000),
-            attempts: res.attempts,
-          },
-        }))
-        setLive(null)
-        setTick((t) => t + 1)
-      })
-      .catch((err) => {
-        if (ctrl.signal.aborted) return
-        setLive(null)
-        setAiError(describeError(err))
-      })
-    return () => ctrl.abort()
-    // La posición (tick) es lo que decide cuándo pedir jugada; el resto no cambia durante la partida.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [aiToMove, tick, aiError])
-
-  // La partida compartida vive en la app local: aquí solo se refleja lo que llega.
-  useEffect(() => {
-    if (phase !== 'playing' || !shared) return
-    const source = new EventSource('/api/game/events')
-    source.onmessage = (e) => {
-      const { moves, seats: taken } = JSON.parse(e.data) as {
-        moves: string[]
-        seats?: { white: string | null; black: string | null }
-      }
-      chess.reset()
-      for (const san of moves) chess.move(san)
-      setSeats({ w: taken?.white ?? null, b: taken?.black ?? null })
-      setTick((t) => t + 1)
-    }
-    return () => source.close()
-  }, [phase, shared, chess])
-
-  /** Jugada de una persona (o de un agente que maneja la página), escrita o hecha en el tablero. */
-  function play(text: string) {
-    const san = tryMove(chess.fen(), text)
-    if (!san) return false
-    if (shared) void post('/api/game/move', { move: san })
-    else {
-      chess.move(san)
-      setTick((t) => t + 1)
-    }
-    return true
-  }
-
-  function restart() {
-    if (shared) void post('/api/game/reset')
-    else newGame()
-  }
-
-  function undo() {
-    if (shared) return void post('/api/game/undo')
-    if (!chess.undo()) return
-    while (players[chess.turn()].kind === 'ai' && chess.history().length) chess.undo()
-    const len = chess.history().length
-    setNotes((n) => Object.fromEntries(Object.entries(n).filter(([ply]) => Number(ply) < len)))
-    setAiError('')
-    setLive(null)
-    setTick((t) => t + 1)
-  }
-
-  function status() {
-    const side = turn === 'w' ? 'blancas' : 'negras'
-    if (chess.isCheckmate()) return `Jaque mate. Ganan las ${turn === 'w' ? 'negras' : 'blancas'}.`
-    if (chess.isStalemate()) return 'Tablas por ahogado.'
-    if (chess.isThreefoldRepetition()) return 'Tablas por triple repetición.'
-    if (chess.isInsufficientMaterial()) return 'Tablas por material insuficiente.'
-    if (chess.isDraw()) return 'Tablas por la regla de los 50 movimientos.'
-    return `Juegan las ${side}${chess.isCheck() ? ' · jaque' : ''}`
-  }
-
-  const history = chess.history({ verbose: true })
+  const history = shown.history({ verbose: true })
   const last = history[history.length - 1]
   const hasHuman = players.w.kind === 'human' || players.b.kind === 'human'
   const base = players.w.kind === 'ai' && players.b.kind === 'human' ? 'b' : 'w'
   // Un color reclamado por un agente solo lo mueve ese agente.
   const claimed = shared && !!seats[turn]
-  const movable = phase === 'playing' && !over && players[turn].kind === 'human' && !claimed ? turn : null
-  const nameplate = (c: 'w' | 'b') => (
+  const movable =
+    phase === 'playing' && view === null && !over && players[turn].kind === 'human' && !claimed ? turn : null
+  const orientation = flipped ? (base === 'w' ? 'b' : 'w') : base
+  const paused = !shared && !over && local.paused
+
+  const play = (text: string) => game.play(text)
+
+  async function copyPgn() {
+    const pgn = buildPgn({ moves, white: playerName('w'), black: playerName('b'), notes: shared ? {} : local.notes })
+    try {
+      await navigator.clipboard.writeText(pgn)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch {
+      setNotice('El navegador no ha dejado copiar al portapapeles.')
+    }
+  }
+
+  const nameplate = (c: Color) => (
     <div className="nameplate">
       <span className={`dot ${c}`} />
       {playerName(c)}
@@ -327,22 +182,13 @@ export default function App() {
         <button
           className="release"
           title="Quita a este agente del color para que pueda moverlo otro"
-          onClick={() => void post('/api/game/release', { color: c === 'w' ? 'white' : 'black' })}
+          onClick={() => remote.release(c)}
         >
           Liberar
         </button>
       )}
     </div>
   )
-  const orientation = flipped ? (base === 'w' ? 'b' : 'w') : base
-  const rows: { n: number; w?: string; b?: string }[] = []
-  history.forEach((m, i) => {
-    if (i % 2 === 0) rows.push({ n: i / 2 + 1, w: m.san })
-    else rows[rows.length - 1].b = m.san
-  })
-  const feed = Object.entries(notes)
-    .map(([ply, note]) => ({ ply: Number(ply), note }))
-    .sort((a, b) => b.ply - a.ply)
 
   return (
     <div className="app">
@@ -350,7 +196,7 @@ export default function App() {
         <h1>
           <span aria-hidden>♞</span> Xess
         </h1>
-        <button onClick={() => setShowConnections(true)}>
+        <button onClick={openConnections}>
           Conexiones
           <span className="count">{connected.filter((c) => c !== 'local').length}</span>
         </button>
@@ -358,7 +204,10 @@ export default function App() {
 
       {notice && (
         <p className="banner bad" role="alert">
-          {notice} <button className="link" onClick={() => setNotice('')}>Cerrar</button>
+          {notice}{' '}
+          <button className="link" onClick={() => setNotice('')}>
+            Cerrar
+          </button>
         </p>
       )}
 
@@ -367,8 +216,8 @@ export default function App() {
           <div className="intro">
             <h2>Juega al ajedrez contra el modelo que elijas</h2>
             <p className="muted">
-              Conecta tu cuenta, escoge rival y cuánto quieres que piense. También puedes sentar a
-              dos modelos frente a frente y mirar.
+              Conecta tu cuenta, escoge rival y cuánto quieres que piense. También puedes sentar a dos modelos
+              frente a frente y mirar.
             </p>
           </div>
           {app && (
@@ -382,59 +231,99 @@ export default function App() {
                 Partida compartida
                 <small className="muted">
                   {' '}
-                  — todas las ventanas abiertas ven y mueven la misma partida; pensada para que dos
-                  personas o dos agentes jueguen cada uno desde la suya
+                  — todas las ventanas abiertas ven y mueven la misma partida; pensada para que dos personas o dos
+                  agentes jueguen cada uno desde la suya
                 </small>
               </span>
             </label>
           )}
           {!shared && (
-          <div className="players">
-            {(['w', 'b'] as const).map((c) => (
-              <PlayerSetup
-                key={c}
-                title={c === 'w' ? 'Blancas' : 'Negras'}
-                value={setup[c]}
-                models={models}
-                connected={connected}
-                onChange={(value) => updateSetup({ [c]: value })}
-                onOpenConnections={() => setShowConnections(true)}
-              />
-            ))}
-          </div>
-          )}
-          {!shared && (
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={setup.giveLegalMoves}
-              onChange={(e) => updateSetup({ giveLegalMoves: e.target.checked })}
-            />
-            <span>
-              Dar al modelo la lista de jugadas legales
-              <small className="muted"> — desactívalo para que tenga que leer el tablero por sí solo</small>
-            </span>
-          </label>
+            <>
+              <div className="players">
+                {COLORS.map((c) => (
+                  <PlayerSetup
+                    key={c}
+                    title={c === 'w' ? 'Blancas' : 'Negras'}
+                    value={setup[c]}
+                    models={models}
+                    connected={connected}
+                    onChange={(value) => updateSetup({ [c]: value })}
+                    onOpenConnections={openConnections}
+                  />
+                ))}
+              </div>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={setup.giveLegalMoves}
+                  onChange={(e) => updateSetup({ giveLegalMoves: e.target.checked })}
+                />
+                <span>
+                  Dar al modelo la lista de jugadas legales
+                  <small className="muted"> — desactívalo para que tenga que leer el tablero por sí solo</small>
+                </span>
+              </label>
+              {(players.w.kind === 'ai' || players.b.kind === 'ai') && (
+                <div className="limits">
+                  <label>
+                    Tiempo máximo por jugada
+                    <select
+                      value={setup.maxSeconds}
+                      onChange={(e) => updateSetup({ maxSeconds: Number(e.target.value) })}
+                    >
+                      {TIME_LIMITS.map(([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {bothAi && (
+                    <label>
+                      Pausa automática
+                      <select
+                        value={setup.pauseEvery}
+                        onChange={(e) => updateSetup({ pauseEvery: Number(e.target.value) })}
+                      >
+                        {PAUSE_EVERY.map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+              )}
+            </>
           )}
           <button
             className="primary big"
             disabled={!ready}
             onClick={() => {
               // A una partida compartida se entra tal como esté; no se reinicia al unirse.
-              if (shared) setNotes({})
-              else newGame()
+              if (!shared) local.restart()
+              setViewPly(null)
+              setFlipped(false)
               setPhase('playing')
             }}
           >
             {loadingSaved ? 'Cargando modelos…' : shared ? 'Entrar en la partida' : 'Empezar partida'}
           </button>
+          {blocked.map((reason) => (
+            <p key={reason} className="error-text" role="status">
+              {reason}
+            </p>
+          ))}
         </main>
       ) : (
         <main className="game">
           <div className="board-col">
             {nameplate(orientation === 'w' ? 'b' : 'w')}
             <Board
-              chess={chess}
+              // Cada posición estrena tablero: no quedan selecciones ni coronaciones a medias.
+              key={`${total}:${view ?? 'actual'}`}
+              chess={shown}
               orientation={orientation}
               movable={movable}
               lastMove={last ? { from: last.from, to: last.to } : null}
@@ -445,85 +334,84 @@ export default function App() {
 
           <aside className="side">
             <p className={`status ${over ? 'over' : ''}`} role="status">
-              {status()}
+              {statusText(chess)}
             </p>
 
-            {aiError && (
+            {remote.offline && (
+              <p className="banner bad" role="alert">
+                Sin conexión con la app local: el tablero puede estar atrasado. Reintentando…
+              </p>
+            )}
+
+            {!shared && local.error && !paused && (
               <div className="banner bad" role="alert">
-                <p>{aiError}</p>
-                <button onClick={() => setAiError('')}>Reintentar</button>
+                <p>{local.error}</p>
+                <button onClick={local.retry}>Reintentar</button>
               </div>
             )}
 
-            {live && (
+            {paused && (
+              <div className="banner" role="status">
+                <p>
+                  {paused === 'restored'
+                    ? 'Partida recuperada. Los modelos no gastan nada hasta que la reanudes.'
+                    : paused === 'auto'
+                      ? `Pausa automática tras ${Math.floor(total / 2)} jugadas, para que dos modelos no gasten sin que nadie mire.`
+                      : 'Partida en pausa: los modelos no piden más jugadas.'}
+                </p>
+                <button className="primary" onClick={local.resume}>
+                  Reanudar
+                </button>
+              </div>
+            )}
+
+            {!shared && local.live && (
               <section className="card live">
                 <h3>
-                  <span className="pulse" /> {playerName(turn)} está pensando · <Elapsed since={live.startedAt} />
-                  {live.attempt > 1 && ` · intento ${live.attempt}`}
+                  <span className="pulse" /> {playerName(turn)} está pensando · <Elapsed since={local.live.startedAt} />
+                  {local.live.attempt > 1 && ` · intento ${local.live.attempt}`}
                 </h3>
-                {live.thinking && <p className="thinking">{live.thinking}</p>}
-                {live.text && <p>{live.text}</p>}
+                {local.live.thinking && <p className="thinking">{local.live.thinking}</p>}
+                {local.live.text && <p>{local.live.text}</p>}
               </section>
             )}
 
-            {movable && <MoveInput key={history.length} legalMoves={chess.moves()} onSubmit={play} />}
+            {movable && <MoveInput key={total} legalMoves={chess.moves()} onSubmit={play} />}
 
-            <section className="card moves">
-              <h3>Jugadas</h3>
-              {rows.length === 0 ? (
-                <p className="muted">Aún no se ha movido ninguna pieza.</p>
-              ) : (
-                <ol>
-                  {rows.map((r) => (
-                    <li key={r.n}>
-                      <span className="n">{r.n}.</span>
-                      <span>{r.w}</span>
-                      <span>{r.b}</span>
-                    </li>
-                  ))}
-                </ol>
-              )}
-            </section>
+            <MoveList moves={moves} view={view} onView={setViewPly} />
 
-            {feed.length > 0 && (
-              <section className="card feed">
-                <h3>Lo que dice el modelo</h3>
-                {feed.map(({ ply, note }) => (
-                  <article key={ply}>
-                    <h4>
-                      {Math.floor(ply / 2) + 1}
-                      {ply % 2 === 0 ? '.' : '…'} {history[ply]?.san}
-                      <span className="muted">
-                        {' '}
-                        · {note.seconds} s{note.attempts > 1 && ` · ${note.attempts} intentos`}
-                      </span>
-                    </h4>
-                    {note.comment && <p>{note.comment}</p>}
-                    {note.thinking && (
-                      <details>
-                        <summary>Ver razonamiento</summary>
-                        <p className="thinking">{note.thinking}</p>
-                      </details>
-                    )}
-                  </article>
-                ))}
-              </section>
-            )}
+            {!shared && <ModelFeed notes={local.notes} moves={moves} names={{ w: playerName('w'), b: playerName('b') }} />}
 
             <div className="actions">
+              {!shared && local.anyAi && !over && !paused && <button onClick={local.pause}>Pausar</button>}
               {hasHuman && (
-                <button onClick={undo} disabled={history.length === 0}>
+                <button
+                  onClick={() => {
+                    setViewPly(null)
+                    game.undo()
+                  }}
+                  disabled={total === 0}
+                >
                   Deshacer
                 </button>
               )}
               <button onClick={() => setFlipped((f) => !f)}>Girar tablero</button>
-              <button onClick={() => void navigator.clipboard.writeText(chess.pgn())} disabled={!history.length}>
-                Copiar PGN
+              <button onClick={() => void copyPgn()} disabled={!total}>
+                {copied ? 'Copiado ✓' : 'Copiar PGN'}
               </button>
-              <button onClick={restart}>Reiniciar</button>
               <button
                 onClick={() => {
-                  if (!shared) newGame()
+                  setViewPly(null)
+                  game.restart()
+                }}
+              >
+                Reiniciar
+              </button>
+              <button
+                onClick={() => {
+                  if (!shared) local.discard()
+                  setViewPly(null)
+                  setFlipped(false)
                   setPhase('setup')
                 }}
               >

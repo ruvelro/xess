@@ -3,6 +3,7 @@
 // ventanas. La web estática funciona igual sin nada de esto.
 import { Chess } from 'chess.js'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -13,8 +14,6 @@ import { buildMcpServer } from './mcp.js'
 const AUTH = 'https://auth.openai.com'
 const API = 'https://api.openai.com/v1'
 const SCOPE = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
-const DIR = process.env.XESS_HOME || join(homedir(), '.xess')
-const FILE = join(DIR, 'chatgpt.json')
 
 const b64url = (buf) => Buffer.from(buf).toString('base64url')
 
@@ -28,18 +27,42 @@ function redirect(res, location) {
   res.end()
 }
 
-async function readJson(req) {
+const badRequest = (message, status = 400) => Object.assign(new Error(message), { status })
+
+/** Cuerpo JSON tal cual venga (MCP admite también listas). */
+async function readBody(req) {
   let size = 0
   const chunks = []
   for await (const chunk of req) {
     size += chunk.length
-    if (size > 4_000_000) throw new Error('Petición demasiado grande.')
+    if (size > 4_000_000) throw badRequest('Petición demasiado grande.', 413)
     chunks.push(chunk)
   }
-  return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+  if (!chunks.length) return {}
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw badRequest('El cuerpo no es JSON válido.')
+  }
 }
 
-export function createHandler({ port }) {
+/** Cuerpo JSON que tiene que ser un objeto, como en toda la API propia. */
+async function readJson(req) {
+  const body = await readBody(req)
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw badRequest('El cuerpo debe ser un objeto JSON, por ejemplo {"move":"e4"}.')
+  }
+  return body
+}
+
+/**
+ * @param opts.port puerto en el que escucha la app (decide qué orígenes se aceptan).
+ * @param opts.home carpeta de datos; por defecto `~/.xess` o la variable XESS_HOME.
+ */
+export function createHandler({ port, home }) {
+  const DIR = home || process.env.XESS_HOME || join(homedir(), '.xess')
+  const FILE = join(DIR, 'chatgpt.json')
+  const GAME_FILE = join(DIR, 'game.json')
   const origins = [`http://127.0.0.1:${port}`, `http://localhost:${port}`]
   const redirectUri = `http://127.0.0.1:${port}/auth/callback`
 
@@ -110,18 +133,32 @@ export function createHandler({ port }) {
         keepTokens(body)
         await save()
       })
+      .then(() => null)
       .catch(async (err) => {
+        // OpenAI ha rechazado el token de refresco: la sesión ya no vale.
         if (err.code && err.code !== 'invalid_client') {
           delete store.tokens
           await save()
+          return null
         }
+        // Fallo de red o pasajero: la sesión se conserva, pero ahora no hay token válido.
+        return err
       })
       .finally(() => {
         refreshing = null
       })
-    await refreshing
+    const failed = await refreshing
+    if (failed) {
+      throw Object.assign(new Error('No se ha podido renovar la sesión de ChatGPT. Comprueba la conexión y reinténtalo.'), {
+        status: 503,
+        code: 'chatgpt_refresh_failed',
+      })
+    }
     return store.tokens?.access ?? null
   }
+
+  const signedOut = (res) =>
+    json(res, 401, { error: { message: 'La sesión de ChatGPT ha caducado. Vuelve a iniciar sesión en Conexiones.', code: 'chatgpt_signed_out' } })
 
   const pending = new Map()
 
@@ -203,7 +240,7 @@ export function createHandler({ port }) {
 
   async function models(res) {
     const token = await accessToken()
-    if (!token) return json(res, 401, { error: { message: 'Inicia sesión con ChatGPT.' } })
+    if (!token) return signedOut(res)
     const upstream = await fetch(`${API}/models`, { headers: { Authorization: `Bearer ${token}` } })
     const body = await upstream.json().catch(() => ({}))
     if (!upstream.ok) return json(res, upstream.status, body)
@@ -215,7 +252,7 @@ export function createHandler({ port }) {
 
   async function responses(req, res) {
     const token = await accessToken()
-    if (!token) return json(res, 401, { error: { message: 'Inicia sesión con ChatGPT.' } })
+    if (!token) return signedOut(res)
     const body = await readJson(req)
     const ctrl = new AbortController()
     res.on('close', () => ctrl.abort())
@@ -242,6 +279,28 @@ export function createHandler({ port }) {
   // Quién ha reclamado cada color: solo quien tenga la ficha puede mover esas piezas.
   const seats = { white: null, black: null }
 
+  // La partida y los asientos sobreviven a cerrar la app: se recuperan del disco al arrancar.
+  try {
+    const saved = JSON.parse(readFileSync(GAME_FILE, 'utf8'))
+    for (const san of saved.moves ?? []) game.move(san)
+    for (const color of ['white', 'black']) {
+      const seat = saved.seats?.[color]
+      if (seat && typeof seat.name === 'string' && typeof seat.token === 'string') seats[color] = { name: seat.name, token: seat.token }
+    }
+  } catch {
+    game.reset()
+  }
+
+  let writing = Promise.resolve()
+  function persist() {
+    const data = JSON.stringify({ moves: game.history(), seats })
+    // De una en una y en orden; si el disco falla, la partida sigue en memoria.
+    writing = writing
+      .then(() => mkdir(DIR, { recursive: true, mode: 0o700 }))
+      .then(() => writeFile(GAME_FILE, data, { mode: 0o600 }))
+      .catch(() => {})
+  }
+
   function gameState() {
     let status = 'playing'
     if (game.isCheckmate()) status = 'checkmate'
@@ -262,6 +321,7 @@ export function createHandler({ port }) {
 
   function changed() {
     version++
+    persist()
     const data = `data: ${JSON.stringify(gameState())}\n\n`
     for (const l of listeners) l.write(data)
     for (const wake of waiters) wake()
@@ -289,13 +349,14 @@ export function createHandler({ port }) {
   function joinSeat(color, name) {
     if (color !== 'white' && color !== 'black') return { error: 'color' }
     if (seats[color]) return { error: 'taken', name: seats[color].name }
-    const label = String(name ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 40) || 'Agente'
+    const label = String(name ?? '').replace(/\p{Cc}/gu, ' ').trim().slice(0, 40) || 'Agente'
     seats[color] = { name: label, token: randomBytes(12).toString('hex') }
     changed()
     return { seat: seats[color].token, color }
   }
 
   const seatOf = (token) => ['white', 'black'].find((c) => token && seats[c]?.token === token) ?? null
+  const anySeat = () => !!(seats.white || seats.black)
 
   function releaseSeat(color) {
     if (!seats[color]) return false
@@ -332,10 +393,11 @@ export function createHandler({ port }) {
       return { color, state: gameState() }
     },
     seat: async (token) => seatOf(token),
-    reset: async () => {
+    reset: async (token) => {
+      if (anySeat() && !seatOf(token)) return { error: 'seat', state: gameState() }
       game.reset()
       changed()
-      return gameState()
+      return { state: gameState() }
     },
     wait: waitTurn,
   }
@@ -353,7 +415,7 @@ export function createHandler({ port }) {
       void server.close()
     })
     await server.connect(transport)
-    await transport.handleRequest(req, res, await readJson(req))
+    await transport.handleRequest(req, res, await readBody(req))
   }
 
   function events(req, res) {
@@ -398,7 +460,14 @@ export function createHandler({ port }) {
       return true
     }
     const post = req.method === 'POST'
-    if (post && !String(req.headers['content-type'] ?? '').includes('application/json')) {
+    // El navegador siempre manda Origin en un POST; curl y los clientes MCP, no. Distingue a la
+    // persona que mira la página de un agente despistado, no de uno que quiera hacer trampas.
+    const fromPage = !!origin
+    const denied = (message) => {
+      json(res, 403, { error: message, code: 'seat', ...gameState() })
+      return true
+    }
+    if (post &&!String(req.headers['content-type'] ?? '').includes('application/json')) {
       json(res, 415, { error: 'Envía el cuerpo como application/json.' })
       return true
     }
@@ -434,20 +503,25 @@ export function createHandler({ port }) {
         json(res, 200, { color: seatOf((await readJson(req)).seat) })
       } else if (path === '/api/game/release' && post) {
         // Lo usa la persona desde la página para echar a un agente que ya no está.
+        // Un agente deja su color con /leave y su ficha; no puede quitarle el suyo a otro.
+        if (!fromPage) return denied('Solo la persona, desde la página, puede liberar un color. Para dejar el tuyo usa /api/game/leave con tu ficha.')
         const { color } = await readJson(req)
         if (color === 'white' || color === 'black') releaseSeat(color)
         json(res, 200, gameState())
       }
       else if (path === '/api/game/undo' && post) {
+        if (anySeat() && !fromPage) return denied('Con colores reclamados, solo la persona puede deshacer desde la página.')
         if (game.undo()) changed()
         json(res, 200, gameState())
       } else if (path === '/api/game/reset' && post) {
+        const { seat } = await readJson(req)
+        if (anySeat() && !fromPage && !seatOf(seat)) return denied('Con colores reclamados, reiniciar exige la ficha de uno de ellos ("seat") o hacerlo desde la página.')
         game.reset()
         changed()
         json(res, 200, gameState())
       } else json(res, 404, { error: 'No existe.' })
     } catch (err) {
-      if (!res.headersSent) json(res, 500, { error: { message: err.message } })
+      if (!res.headersSent) json(res, err.status ?? 500, { error: { message: err.message, code: err.code } })
       else res.end()
     }
     return true

@@ -1,5 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk'
-import type { ModelInfo, Provider } from './types'
+import type { ModelInfo, Provider, Usage } from './types'
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
@@ -20,10 +20,6 @@ function client(apiKey: string) {
 
 export const anthropicProvider: Provider = {
   id: 'anthropic',
-  label: 'Claude (Anthropic)',
-  needsKey: true,
-  keyHint: 'sk-ant-…',
-  keyUrl: 'https://platform.claude.com/settings/keys',
 
   async listModels(apiKey) {
     const out: ModelInfo[] = []
@@ -50,8 +46,10 @@ export const anthropicProvider: Provider = {
     const anthropic = client(apiKey)
     const messages: Anthropic.Beta.BetaMessageParam[] = []
     const useFallback = FALLBACK_MODELS.has(model.id)
+    const usage: Usage = { input: 0, output: 0 }
 
     return {
+      usage,
       async send(userText, cb) {
         messages.push({ role: 'user', content: userText })
         const stream = anthropic.beta.messages.stream(
@@ -76,6 +74,12 @@ export const anthropicProvider: Provider = {
           else if (event.delta.type === 'text_delta') cb.onText(event.delta.text)
         }
         const message = await stream.finalMessage()
+        // Lo leído de caché también es entrada, aunque se cobre distinto.
+        usage.input +=
+          message.usage.input_tokens +
+          (message.usage.cache_read_input_tokens ?? 0) +
+          (message.usage.cache_creation_input_tokens ?? 0)
+        usage.output += message.usage.output_tokens
         if (message.stop_reason === 'refusal') {
           throw new Error('El modelo ha declinado responder a esta petición.')
         }

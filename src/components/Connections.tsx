@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { PROVIDERS, type ProviderId } from '../ai'
-import { startOpenRouterLogin } from '../ai/openrouter'
-import type { AppInfo, ModelsState } from '../App'
+import { startOpenRouterLogin } from '../ai/openrouter-auth'
+import type { AppInfo, ModelsState } from '../hooks/useConnections'
 
 interface Props {
   keys: Partial<Record<ProviderId, string>>
@@ -17,10 +17,25 @@ const KEYED: ProviderId[] = ['anthropic', 'openai', 'openrouter']
 
 export function Connections({ keys, models, app, onChatgptLogout, onConnect, onDisconnect, onClose }: Props) {
   const [drafts, setDrafts] = useState<Partial<Record<ProviderId, string>>>({})
+  const dialog = useRef<HTMLDialogElement>(null)
+
+  // Un <dialog> modal ya retiene el foco, se cierra con Escape y lo devuelve al botón que lo abrió.
+  useEffect(() => {
+    const el = dialog.current
+    if (el && !el.open) el.showModal()
+    return () => el?.close()
+  }, [])
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" role="dialog" aria-label="Conexiones" onClick={(e) => e.stopPropagation()}>
+    <dialog
+      className="modal"
+      aria-label="Conexiones"
+      ref={dialog}
+      onClose={onClose}
+      // Pinchar fuera del cuadro (en el fondo) lo cierra.
+      onClick={(e) => e.target === e.currentTarget && onClose()}
+    >
+      <div className="modal-body">
         <header>
           <h2>Conexiones</h2>
           <button className="ghost" onClick={onClose} aria-label="Cerrar">
@@ -132,6 +147,6 @@ export function Connections({ keys, models, app, onChatgptLogout, onConnect, onD
           )
         })}
       </div>
-    </div>
+    </dialog>
   )
 }

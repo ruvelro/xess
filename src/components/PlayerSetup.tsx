@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { EFFORT_LABELS, PROVIDERS, PROVIDER_ORDER, type ProviderId } from '../ai'
-import type { ModelsState } from '../App'
+import type { ModelsState } from '../hooks/useConnections'
 import type { PlayerConfig } from '../store'
 
 interface Props {
@@ -49,9 +49,11 @@ export function PlayerSetup({ title, value, models, connected, onChange, onOpenC
           <label>
             Proveedor
             <select value={value.provider} onChange={(e) => pickProvider(e.target.value as ProviderId)}>
-              {PROVIDER_ORDER.filter((id) => connected.includes(id)).map((id) => (
-                <option key={id} value={id}>
+              {/* El proveedor guardado puede no estar conectado ahora: se muestra para que se entienda. */}
+              {PROVIDER_ORDER.filter((id) => connected.includes(id) || id === value.provider).map((id) => (
+                <option key={id} value={id} disabled={!connected.includes(id)}>
                   {PROVIDERS[id].label}
+                  {!connected.includes(id) && ' (sin conectar)'}
                 </option>
               ))}
             </select>

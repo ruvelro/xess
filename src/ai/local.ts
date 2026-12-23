@@ -4,8 +4,6 @@ import type { Provider } from './types'
 /** Rival sin IA para probar el tablero sin gastar nada: mueve casi al azar. */
 export const localProvider: Provider = {
   id: 'local',
-  label: 'Sin IA (prueba)',
-  needsKey: false,
 
   async listModels() {
     return [{ id: 'azar', name: 'Azar 1.0', provider: 'local', efforts: [] }]
@@ -13,6 +11,7 @@ export const localProvider: Provider = {
 
   startSession({ fen, signal }) {
     return {
+      usage: { input: 0, output: 0 },
       async send(_text, cb) {
         await new Promise((r) => setTimeout(r, 500))
         if (signal.aborted) throw new DOMException('Aborted', 'AbortError')

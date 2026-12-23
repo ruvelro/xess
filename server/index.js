@@ -1,24 +1,15 @@
 #!/usr/bin/env node
 // Xess como app local: sirve la misma web que se publica y le añade lo de core.js.
 import { spawn } from 'node:child_process'
-import { createReadStream, existsSync, statSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { extname, join, normalize } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHandler } from './core.js'
+import { createStatic } from './static.js'
 
 const DIST = join(fileURLToPath(new URL('..', import.meta.url)), 'dist')
 const PORT = Number(process.env.PORT) || 1455
-const TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript',
-  '.css': 'text/css',
-  '.svg': 'image/svg+xml',
-  '.json': 'application/json',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-}
 
 const URL_BASE = `http://127.0.0.1:${PORT}`
 const stdio = process.argv[2] === 'mcp'
@@ -32,16 +23,25 @@ function serve() {
   }
   const handle = createHandler({ port: PORT })
   return new Promise((resolve) => {
-    createServer(async (req, res) => {
-      if (await handle(req, res)) return
-      const path = normalize(decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname))
-      let file = join(DIST, path)
-      if (!file.startsWith(DIST) || !existsSync(file) || statSync(file).isDirectory()) {
-        file = join(DIST, 'index.html')
+    const serveStatic = createStatic(DIST)
+    const server = createServer(async (req, res) => {
+      // Nada de lo que llegue en una petición debe poder cerrar la app.
+      try {
+        if (!(await handle(req, res))) serveStatic(req, res)
+      } catch (err) {
+        console.error(err)
+        if (!res.headersSent) res.writeHead(500)
+        res.end()
       }
-      res.writeHead(200, { 'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream' })
-      createReadStream(file).pipe(res)
-    }).listen(PORT, '127.0.0.1', () => {
+    })
+    server.on('error', (err) => {
+      if (err.code !== 'EADDRINUSE') throw err
+      console.error(
+        `El puerto ${PORT} ya está en uso. Si es otra ventana de Xess, ábrela en ${URL_BASE}; si no, elige otro puerto: PORT=1456 npm run app`,
+      )
+      process.exit(1)
+    })
+    server.listen(PORT, '127.0.0.1', () => {
       say(`Xess está en ${URL_BASE}  (Ctrl+C para cerrar)`)
       resolve()
     })

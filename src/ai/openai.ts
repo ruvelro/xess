@@ -1,5 +1,5 @@
 import OpenAI from 'openai'
-import type { ModelInfo, MoveSession, Provider, StreamCallbacks } from './types'
+import type { ModelInfo, MoveSession, Provider, StreamCallbacks, Usage } from './types'
 
 // La API no dice qué modelos conversan, así que se descartan los que claramente no.
 const NOT_CHAT = /embed|whisper|tts|audio|realtime|transcri|dall-e|image|moderation|sora|babbage|davinci|instruct|search|computer-use/i
@@ -14,8 +14,9 @@ export function responsesSession(
   opts: { model: string; effort: string; system: string; signal: AbortSignal },
 ): MoveSession {
   const input: Turn[] = []
+  const usage: Usage = { input: 0, output: 0 }
 
-  async function run(cb: StreamCallbacks, withSummary: boolean) {
+  async function run(cb: StreamCallbacks, reasoning: 'summary' | 'effort' | 'none') {
     const stream = await client.responses.create(
       {
         model: opts.model,
@@ -23,11 +24,11 @@ export function responsesSession(
         input,
         stream: true,
         store: false,
-        ...(opts.effort
+        ...(opts.effort && reasoning !== 'none'
           ? {
               reasoning: {
                 effort: opts.effort as 'low',
-                ...(withSummary ? { summary: 'auto' as const } : {}),
+                ...(reasoning === 'summary' ? { summary: 'auto' as const } : {}),
               },
             }
           : {}),
@@ -41,6 +42,9 @@ export function responsesSession(
         cb.onText(event.delta)
       } else if (event.type === 'response.reasoning_summary_text.delta') {
         cb.onThinking(event.delta)
+      } else if (event.type === 'response.completed') {
+        usage.input += event.response.usage?.input_tokens ?? 0
+        usage.output += event.response.usage?.output_tokens ?? 0
       } else if (event.type === 'response.failed') {
         const error = event.response.error
         throw Object.assign(new Error(error?.message ?? 'El proveedor no ha completado la respuesta.'), {
@@ -52,15 +56,20 @@ export function responsesSession(
   }
 
   return {
+    usage,
     async send(userText, cb) {
       input.push({ role: 'user', content: userText })
-      let text: string
-      try {
-        text = await run(cb, true)
-      } catch (err) {
-        // Algunas cuentas no pueden pedir el resumen del razonamiento: se repite sin él.
-        if (!(err instanceof OpenAI.BadRequestError) || !opts.effort) throw err
-        text = await run(cb, false)
+      // Algunas cuentas no pueden pedir el resumen del razonamiento, y algunos modelos no
+      // admiten nivel de razonamiento (o no el elegido): se va quitando hasta que lo acepten.
+      const steps = opts.effort ? (['summary', 'effort', 'none'] as const) : (['none'] as const)
+      let text = ''
+      for (const [i, step] of steps.entries()) {
+        try {
+          text = await run(cb, step)
+          break
+        } catch (err) {
+          if (!(err instanceof OpenAI.BadRequestError) || i === steps.length - 1) throw err
+        }
       }
       input.push({ role: 'assistant', content: text })
       return text
@@ -70,10 +79,6 @@ export function responsesSession(
 
 export const openaiProvider: Provider = {
   id: 'openai',
-  label: 'OpenAI (clave API)',
-  needsKey: true,
-  keyHint: 'sk-…',
-  keyUrl: 'https://platform.openai.com/api-keys',
 
   async listModels(apiKey) {
     const client = new OpenAI({ apiKey, dangerouslyAllowBrowser: true })

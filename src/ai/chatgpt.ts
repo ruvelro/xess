@@ -9,8 +9,6 @@ import type { ModelInfo, Provider } from './types'
  */
 export const chatgptProvider: Provider = {
   id: 'chatgpt',
-  label: 'ChatGPT (tu plan)',
-  needsKey: false,
 
   async listModels() {
     const res = await fetch('/api/chatgpt/models')

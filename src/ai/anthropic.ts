@@ -3,13 +3,18 @@ import type { ModelInfo, Provider, Usage } from './types'
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
-// Modelos con clasificadores que pueden declinar una petición: se activa el
-// fallback en servidor para que la partida no se quede a medias.
-const FALLBACK_MODELS = new Set([
+// Algunos modelos tienen clasificadores que pueden declinar una petición; con el fallback en
+// servidor otro modelo la retoma y la partida no se queda a medias. Qué modelos lo admiten lo
+// dice la propia API (`allowed_fallback_models`, que solo aparece con esta cabecera beta).
+const FALLBACK_BETA = 'server-side-fallback-2026-07-01'
+// Respaldo por si la API no devuelve ese dato: los modelos para los que Anthropic lo recomienda.
+const FALLBACK_KNOWN = new Set([
   'claude-fable-5-2',
   'claude-fable-5-1',
+  'claude-opus-5-6',
   'claude-opus-5-5',
   'claude-opus-5',
+  'claude-sonnet-5-6',
   'claude-sonnet-5-5',
 ])
 
@@ -23,7 +28,7 @@ export const anthropicProvider: Provider = {
 
   async listModels(apiKey) {
     const out: ModelInfo[] = []
-    for await (const m of client(apiKey).models.list()) {
+    for await (const m of client(apiKey).beta.models.list({ betas: [FALLBACK_BETA] })) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const caps = (m as any).capabilities ?? {}
       const efforts = caps.effort?.supported
@@ -35,6 +40,9 @@ export const anthropicProvider: Provider = {
         provider: 'anthropic',
         efforts,
         adaptiveThinking: !!caps.thinking?.types?.adaptive?.supported,
+        fallback: Array.isArray(m.allowed_fallback_models)
+          ? m.allowed_fallback_models.length > 0
+          : FALLBACK_KNOWN.has(m.id),
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         maxTokens: (m as any).max_tokens ?? undefined,
       })
@@ -45,7 +53,7 @@ export const anthropicProvider: Provider = {
   startSession({ apiKey, model, effort, system, signal }) {
     const anthropic = client(apiKey)
     const messages: Anthropic.Beta.BetaMessageParam[] = []
-    const useFallback = FALLBACK_MODELS.has(model.id)
+    const useFallback = model.fallback ?? FALLBACK_KNOWN.has(model.id)
     const usage: Usage = { input: 0, output: 0 }
 
     return {
@@ -63,7 +71,7 @@ export const anthropicProvider: Provider = {
               : {}),
             ...(effort ? { output_config: { effort: effort as 'low' } } : {}),
             ...(useFallback
-              ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const }
+              ? { betas: [FALLBACK_BETA], fallbacks: 'default' as const }
               : {}),
           },
           { signal },

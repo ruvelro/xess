@@ -98,11 +98,13 @@ export interface SideStats {
   output: number
   /** null si ningún movimiento trajo coste. */
   cost: number | null
+  /** Parte del coste es una estimación por precio de lista. */
+  estimated: boolean
 }
 
 /** Recuento por color de lo que han hecho los modelos en la partida. */
 export function sideStats(notes: Notes): Record<Color, SideStats> {
-  const empty = (): SideStats => ({ moves: 0, retries: 0, seconds: 0, input: 0, output: 0, cost: null })
+  const empty = (): SideStats => ({ moves: 0, retries: 0, seconds: 0, input: 0, output: 0, cost: null, estimated: false })
   const out = { w: empty(), b: empty() }
   for (const [ply, note] of Object.entries(notes)) {
     const side = out[Number(ply) % 2 === 0 ? 'w' : 'b']
@@ -112,6 +114,7 @@ export function sideStats(notes: Notes): Record<Color, SideStats> {
     side.input += note.usage?.input ?? 0
     side.output += note.usage?.output ?? 0
     if (note.usage?.cost != null) side.cost = (side.cost ?? 0) + note.usage.cost
+    if (note.usage?.estimated) side.estimated = true
   }
   return out
 }
@@ -122,12 +125,12 @@ export function formatTokens(n: number): string {
   return `${(n / 1_000_000).toFixed(2)}M`
 }
 
-export function formatCost(usd: number): string {
-  return `$${usd < 0.01 ? usd.toFixed(4) : usd.toFixed(2)}`
+export function formatCost(usd: number, estimated = false): string {
+  return `${estimated ? '≈ ' : ''}$${usd < 0.01 ? usd.toFixed(4) : usd.toFixed(2)}`
 }
 
 export function formatUsage(usage: Usage | undefined): string {
   if (!usage || (!usage.input && !usage.output)) return ''
   const tokens = `${formatTokens(usage.input)} → ${formatTokens(usage.output)} tokens`
-  return usage.cost != null ? `${tokens} · ${formatCost(usage.cost)}` : tokens
+  return usage.cost != null ? `${tokens} · ${formatCost(usage.cost, usage.estimated)}` : tokens
 }

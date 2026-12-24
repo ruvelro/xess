@@ -31,7 +31,9 @@ export function ModelFeed({ notes, moves, names }: Props) {
               <th scope="col" title="Tokens de entrada → salida">
                 Tokens
               </th>
-              <th scope="col">Coste</th>
+              <th scope="col" title="≈ indica una estimación con el precio de lista del modelo">
+                Coste
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -46,7 +48,7 @@ export function ModelFeed({ notes, moves, names }: Props) {
                   <td>{s.retries}</td>
                   <td>{Math.round(s.seconds / s.moves)} s</td>
                   <td>{s.input || s.output ? `${formatTokens(s.input)} → ${formatTokens(s.output)}` : '—'}</td>
-                  <td>{s.cost === null ? '—' : formatCost(s.cost)}</td>
+                  <td>{s.cost === null ? '—' : formatCost(s.cost, s.estimated)}</td>
                 </tr>
               )
             })}

@@ -8,6 +8,10 @@ export interface ModelInfo {
   efforts: string[]
   adaptiveThinking?: boolean
   maxTokens?: number
+  /** Anthropic: el modelo puede declinar una petición y admite que otro la retome. */
+  fallback?: boolean
+  /** Dólares por token, cuando se conoce el precio del modelo. */
+  pricing?: { input: number; output: number }
 }
 
 export interface StreamCallbacks {
@@ -19,8 +23,10 @@ export interface StreamCallbacks {
 export interface Usage {
   input: number
   output: number
-  /** En dólares, solo cuando el proveedor lo dice en la respuesta (hoy, OpenRouter). */
+  /** En dólares: lo que dice el proveedor en la respuesta (OpenRouter) o una estimación por precio de lista. */
   cost?: number
+  /** El coste se ha calculado con el precio de lista del modelo, no lo ha dado el proveedor. */
+  estimated?: boolean
 }
 
 export interface SessionOptions {

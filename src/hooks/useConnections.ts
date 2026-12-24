@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { PROVIDER_ORDER, loadProvider, type ModelInfo, type ProviderId } from '../ai'
 import { finishOpenRouterLogin } from '../ai/openrouter-auth'
+import { loadPrices, priceOf } from '../ai/pricing'
 import { describeError } from '../errors'
 import { loadKeys, saveKeys, type Keys } from '../store'
 
@@ -47,6 +48,13 @@ export function useConnections(opts: { onNotice: (text: string) => void; onOpen:
     (id: ProviderId, key: string): Promise<boolean> =>
       loadProvider(id)
         .then((provider) => provider.listModels(key))
+        .then(async (list) => {
+          // Con clave de Anthropic u OpenAI la API no dice el coste: se estima con el precio de lista,
+          // que se vuelve a pedir en cada conexión.
+          if (id !== 'anthropic' && id !== 'openai') return list
+          const prices = await loadPrices()
+          return list.map((model) => ({ ...model, pricing: priceOf(prices, id, model.id) }))
+        })
         .then(
           (list) => {
             setModels((m) => ({ ...m, [id]: { status: 'ready', list } }))

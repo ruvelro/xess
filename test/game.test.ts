@@ -64,10 +64,10 @@ describe('recuentos', () => {
     const stats = sideStats({
       0: { comment: '', thinking: '', seconds: 4, attempts: 1, usage: { input: 100, output: 20, cost: 0.01 } },
       1: { comment: '', thinking: '', seconds: 9, attempts: 3, usage: { input: 500, output: 80 } },
-      2: { comment: '', thinking: '', seconds: 6, attempts: 2, usage: { input: 150, output: 30, cost: 0.02 } },
+      2: { comment: '', thinking: '', seconds: 6, attempts: 2, usage: { input: 150, output: 30, cost: 0.02, estimated: true } },
     })
-    expect(stats.w).toEqual({ moves: 2, retries: 1, seconds: 10, input: 250, output: 50, cost: 0.03 })
-    expect(stats.b).toEqual({ moves: 1, retries: 2, seconds: 9, input: 500, output: 80, cost: null })
+    expect(stats.w).toEqual({ moves: 2, retries: 1, seconds: 10, input: 250, output: 50, cost: 0.03, estimated: true })
+    expect(stats.b).toEqual({ moves: 1, retries: 2, seconds: 9, input: 500, output: 80, cost: null, estimated: false })
   })
 
   it('da formato a tokens y coste', () => {
@@ -78,6 +78,7 @@ describe('recuentos', () => {
     expect(formatCost(0.0042)).toBe('$0.0042')
     expect(formatCost(1.5)).toBe('$1.50')
     expect(formatUsage({ input: 1200, output: 300, cost: 0.5 })).toBe('1.2k → 300 tokens · $0.50')
+    expect(formatUsage({ input: 1200, output: 300, cost: 0.5, estimated: true })).toBe('1.2k → 300 tokens · ≈ $0.50')
     expect(formatUsage({ input: 0, output: 0 })).toBe('')
     expect(formatUsage(undefined)).toBe('')
   })

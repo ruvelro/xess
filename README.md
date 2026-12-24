@@ -40,18 +40,21 @@ Hace falta Node 20 o posterior.
 
 ## Durante la partida
 
-- **Pausa y límites.** Con un modelo en juego hay un botón «Pausar», y al
-  configurar la partida se elige el tiempo máximo por jugada (10 minutos por
-  defecto). Si juegan dos modelos entre sí, la partida se pausa sola cada 40
-  jugadas para que no gasten sin que nadie mire; también se puede cambiar.
+- **Pausa y límites.** Con un modelo en juego hay un botón «Pausar». Al
+  configurar la partida puedes poner un tiempo máximo por jugada y, si juegan
+  dos modelos entre sí, una pausa automática cada cierto número de jugadas
+  para que no gasten sin que nadie mire. Por defecto no hay ninguno de los dos.
 - **Se guarda sola.** Al recargar la página vuelves a la partida donde estaba,
   en pausa hasta que pulses «Reanudar». La partida compartida y sus asientos se
   guardan en `~/.xess/game.json` y sobreviven a cerrar la app.
 - **Repasar.** Pincha cualquier jugada de la lista, usa los botones ⏮ ◀ ▶ ⏭ o
   las flechas del teclado para ver posiciones anteriores sin tocar la partida.
 - **Cómo va cada modelo.** Por color: jugadas, respuestas sin jugada legal que
-  hubo que repetir, tiempo medio y tokens. El coste solo aparece cuando el
-  proveedor lo devuelve con la respuesta (hoy, OpenRouter).
+  hubo que repetir, tiempo medio, tokens y coste. OpenRouter devuelve el coste
+  real con cada respuesta. Con clave de Anthropic u OpenAI se estima (marcado
+  con ≈) multiplicando los tokens por el precio de lista del modelo, que se
+  descarga del catálogo público de OpenRouter cada vez que conectas la cuenta.
+  Con tu plan de ChatGPT no hay coste por jugada.
 - **PGN.** «Copiar PGN» incluye quién jugaba con cada color, el resultado y lo
   que dijo cada modelo como comentario de su jugada.
 - **Teclado y táctil.** Las piezas se arrastran con el dedo o el ratón, o se

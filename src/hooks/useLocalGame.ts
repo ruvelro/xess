@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { requestMove, tryMove } from '../ai/engine'
+import { estimateCost } from '../ai/pricing'
 import { describeError } from '../errors'
 import { replay, type Color, type Notes } from '../game'
 import { clearGame, loadGame, saveGame, type Keys, type PlayerConfig } from '../store'
@@ -85,6 +86,10 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
       .then((res) => {
         if (ctrl.signal.aborted) return
         setMoves([...history, res.san])
+        const usage =
+          res.usage.cost == null && model.pricing && (res.usage.input || res.usage.output)
+            ? { ...res.usage, cost: estimateCost(model.pricing, res.usage), estimated: true }
+            : res.usage
         setNotes((n) => ({
           ...n,
           [ply]: {
@@ -92,7 +97,7 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
             thinking,
             seconds: Math.round((Date.now() - startedAt) / 1000),
             attempts: res.attempts,
-            usage: res.usage,
+            usage,
           },
         }))
         setLive(null)

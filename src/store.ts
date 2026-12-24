@@ -57,8 +57,8 @@ export const loadSetup = () =>
     b: { kind: 'ai', provider: 'local', modelId: 'azar', effort: '' },
     giveLegalMoves: true,
     shared: false,
-    maxSeconds: 600,
-    pauseEvery: 40,
+    maxSeconds: 0,
+    pauseEvery: 0,
   })
 export const saveSetup = (setup: Setup) => void write(SETUP, setup)
 

@@ -4,7 +4,7 @@
 import { Chess } from 'chess.js'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -26,6 +26,18 @@ function redirect(res, location) {
   res.writeHead(302, { Location: location })
   res.end()
 }
+
+/** Escribe a un archivo aparte y lo cambia de nombre: un corte a medias no deja el bueno estropeado. */
+async function writePrivate(dir, file, data) {
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const tmp = `${file}.${process.pid}.tmp`
+  await writeFile(tmp, data, { mode: 0o600 })
+  await rename(tmp, file)
+}
+
+// Un inicio de sesión que no vuelve en este tiempo se da por abandonado.
+const LOGIN_MS = 10 * 60_000
+const COMMENT_MAX = 500
 
 const badRequest = (message, status = 400) => Object.assign(new Error(message), { status })
 
@@ -83,8 +95,7 @@ export function createHandler({ port, home }) {
     return store
   }
   async function save() {
-    await mkdir(DIR, { recursive: true, mode: 0o700 })
-    await writeFile(FILE, JSON.stringify(store, null, 2), { mode: 0o600 })
+    await writePrivate(DIR, FILE, JSON.stringify(store, null, 2))
   }
 
   async function tokenRequest(params) {
@@ -166,7 +177,9 @@ export function createHandler({ port, home }) {
     const s = await load()
     const verifier = b64url(randomBytes(32))
     const state = b64url(randomBytes(16))
-    pending.set(state, verifier)
+    const now = Date.now()
+    for (const [key, entry] of pending) if (now - entry.at > LOGIN_MS) pending.delete(key)
+    pending.set(state, { verifier, at: now })
     const params = new URLSearchParams({
       // La primera vez OpenAI registra la app y devuelve su client_id en el retorno.
       client_id: s.clientId ?? 'dynamic_agent_client',
@@ -186,9 +199,10 @@ export function createHandler({ port, home }) {
 
   async function callback(url, res) {
     const fail = (msg) => redirect(res, `/?chatgpt_error=${encodeURIComponent(msg)}`)
-    const verifier = pending.get(url.searchParams.get('state') ?? '')
-    if (!verifier) return fail('La respuesta de OpenAI no corresponde a un inicio de sesión de esta app.')
-    pending.delete(url.searchParams.get('state'))
+    const entry = pending.get(url.searchParams.get('state') ?? '')
+    pending.delete(url.searchParams.get('state') ?? '')
+    if (!entry || Date.now() - entry.at > LOGIN_MS) return fail('La respuesta de OpenAI no corresponde a un inicio de sesión de esta app.')
+    const { verifier } = entry
     if (url.searchParams.get('error')) return fail('No se ha autorizado el acceso.')
     const s = await load()
     const clientId = url.searchParams.get('client_id') ?? s.clientId
@@ -278,26 +292,31 @@ export function createHandler({ port, home }) {
   const listeners = new Set()
   // Quién ha reclamado cada color: solo quien tenga la ficha puede mover esas piezas.
   const seats = { white: null, black: null }
+  // Lo que dice cada agente al mover, por número de medio movimiento (0 = la primera jugada).
+  let comments = {}
 
   // La partida y los asientos sobreviven a cerrar la app: se recuperan del disco al arrancar.
   try {
     const saved = JSON.parse(readFileSync(GAME_FILE, 'utf8'))
     for (const san of saved.moves ?? []) game.move(san)
+    for (const [ply, text] of Object.entries(saved.comments ?? {})) {
+      if (Number(ply) < game.history().length && typeof text === 'string') comments[ply] = text.slice(0, COMMENT_MAX)
+    }
     for (const color of ['white', 'black']) {
       const seat = saved.seats?.[color]
       if (seat && typeof seat.name === 'string' && typeof seat.token === 'string') seats[color] = { name: seat.name, token: seat.token }
     }
   } catch {
     game.reset()
+    comments = {}
   }
 
   let writing = Promise.resolve()
   function persist() {
-    const data = JSON.stringify({ moves: game.history(), seats })
+    const data = JSON.stringify({ moves: game.history(), comments, seats })
     // De una en una y en orden; si el disco falla, la partida sigue en memoria.
     writing = writing
-      .then(() => mkdir(DIR, { recursive: true, mode: 0o700 }))
-      .then(() => writeFile(GAME_FILE, data, { mode: 0o600 }))
+      .then(() => writePrivate(DIR, GAME_FILE, data))
       .catch(() => {})
   }
 
@@ -315,6 +334,7 @@ export function createHandler({ port, home }) {
       status,
       legalMoves: game.moves(),
       board: game.ascii(),
+      comments,
       seats: { white: seats.white?.name ?? null, black: seats.black?.name ?? null },
     }
   }
@@ -365,8 +385,14 @@ export function createHandler({ port, home }) {
     return true
   }
 
+  function resetGame() {
+    game.reset()
+    comments = {}
+    changed()
+  }
+
   /** Devuelve 'ok', 'illegal' o 'seat' (el color que mueve está reclamado y la ficha no es la suya). */
-  function applyMove(text, token) {
+  function applyMove(text, token, comment) {
     const turn = game.turn() === 'w' ? 'white' : 'black'
     if (seats[turn] && seats[turn].token !== token) return 'seat'
     try {
@@ -376,14 +402,16 @@ export function createHandler({ port, home }) {
     } catch {
       return 'illegal'
     }
+    const said = typeof comment === 'string' ? comment.replace(/\p{Cc}+/gu, ' ').trim().slice(0, COMMENT_MAX) : ''
+    if (said) comments[game.history().length - 1] = said
     changed()
     return 'ok'
   }
 
   const backend = {
     state: async () => gameState(),
-    move: async (text, token) => {
-      const result = applyMove(text, token)
+    move: async (text, token, comment) => {
+      const result = applyMove(text, token, comment)
       return result === 'ok' ? { state: gameState() } : { error: result, state: gameState() }
     },
     join: async (color, name) => ({ ...joinSeat(color, name), state: gameState() }),
@@ -395,8 +423,7 @@ export function createHandler({ port, home }) {
     seat: async (token) => seatOf(token),
     reset: async (token) => {
       if (anySeat() && !seatOf(token)) return { error: 'seat', state: gameState() }
-      game.reset()
-      changed()
+      resetGame()
       return { state: gameState() }
     },
     wait: waitTurn,
@@ -434,9 +461,9 @@ export function createHandler({ port, home }) {
   }
 
   async function move(req, res) {
-    const { move: text, seat } = await readJson(req)
+    const { move: text, seat, comment } = await readJson(req)
     if (typeof text !== 'string') return json(res, 400, { error: 'Falta "move", por ejemplo {"move":"e4"}.' })
-    const result = applyMove(text, seat)
+    const result = applyMove(text, seat, comment)
     if (result === 'seat') {
       const state = gameState()
       return json(res, 403, { error: `Las ${state.turn === 'white' ? 'blancas' : 'negras'} las lleva ${state.seats[state.turn]}: solo quien tiene su ficha puede moverlas.`, code: 'seat', ...state })
@@ -511,13 +538,15 @@ export function createHandler({ port, home }) {
       }
       else if (path === '/api/game/undo' && post) {
         if (anySeat() && !fromPage) return denied('Con colores reclamados, solo la persona puede deshacer desde la página.')
-        if (game.undo()) changed()
+        if (game.undo()) {
+          delete comments[game.history().length]
+          changed()
+        }
         json(res, 200, gameState())
       } else if (path === '/api/game/reset' && post) {
         const { seat } = await readJson(req)
         if (anySeat() && !fromPage && !seatOf(seat)) return denied('Con colores reclamados, reiniciar exige la ficha de uno de ellos ("seat") o hacerlo desde la página.')
-        game.reset()
-        changed()
+        resetGame()
         json(res, 200, gameState())
       } else json(res, 404, { error: 'No existe.' })
     } catch (err) {

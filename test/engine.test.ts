@@ -115,6 +115,12 @@ describe('requestMove', () => {
     expect(prompts).toHaveLength(3)
   })
 
+  it('lo gastado en respuestas que no sirvieron viaja con el error', async () => {
+    const { session } = scripted(['MOVE: e5', 'MOVE: e5', 'MOVE: e5'])
+    const err = await requestMove(request(session)).catch((e) => e)
+    expect(err.usage.input).toBeGreaterThan(0)
+  })
+
   it('el rival sin IA siempre da una jugada legal', async () => {
     const result = await requestMove(request(scripted([]).session, { startSession: undefined }))
     expect(tryMove(START, result.san)).toBe(result.san)

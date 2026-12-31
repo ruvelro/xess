@@ -1,5 +1,6 @@
 import { Chess } from 'chess.js'
 import { loadProvider } from './index'
+import { movetext } from '../game'
 import type { ModelInfo, MoveSession, SessionOptions, Usage } from './types'
 
 const MAX_ATTEMPTS = 3
@@ -10,6 +11,8 @@ export interface MoveRequest {
   effort: string
   fen: string
   history: string[]
+  /** FEN desde el que empezó la partida, si no fue la posición inicial. */
+  start?: string
   giveLegalMoves: boolean
   signal: AbortSignal
   onThinking: (delta: string) => void
@@ -36,14 +39,6 @@ Your reply is shown to your opponent next to the board, so keep it short: one or
 MOVE: <your move>
 
 Write the move in standard algebraic notation, for example "MOVE: Nf3", "MOVE: exd5", "MOVE: O-O" or "MOVE: e8=Q". The game only continues if that line contains a legal move.`
-}
-
-function numbered(history: string[]) {
-  let out = ''
-  history.forEach((san, i) => {
-    out += i % 2 === 0 ? `${i / 2 + 1}. ${san} ` : `${san} `
-  })
-  return out.trim()
 }
 
 /** Intenta aplicar lo que haya escrito el modelo, en SAN o en coordenadas (e2e4). */
@@ -90,22 +85,27 @@ export async function requestMove(req: MoveRequest): Promise<MoveResult> {
 
   let prompt = [
     `FEN: ${req.fen}`,
-    `Moves so far: ${req.history.length ? numbered(req.history) : '(none, this is the first move)'}`,
+    `Moves so far: ${req.history.length ? movetext(req.history, req.start) : '(none, this is the first move)'}`,
     req.giveLegalMoves ? `Legal moves: ${legal.join(', ')}` : '',
     `It is ${color}'s turn. Your move.`,
   ]
     .filter(Boolean)
     .join('\n')
 
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    req.onAttempt(attempt)
-    const reply = await session.send(prompt, { onThinking: req.onThinking, onText: req.onText })
-    const { raw, comment } = parseReply(reply)
-    const san = raw ? tryMove(req.fen, raw) : null
-    if (san) return { san, comment, attempts: attempt, usage: { ...session.usage } }
-    prompt = raw
-      ? `"${raw}" is not a legal move in this position. The legal moves are: ${legal.join(', ')}. Choose one of them and end with the line "MOVE: <your move>".`
-      : `I could not find the "MOVE: <your move>" line in your reply. Please answer again and end with it. The legal moves are: ${legal.join(', ')}.`
+  try {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      req.onAttempt(attempt)
+      const reply = await session.send(prompt, { onThinking: req.onThinking, onText: req.onText })
+      const { raw, comment } = parseReply(reply)
+      const san = raw ? tryMove(req.fen, raw) : null
+      if (san) return { san, comment, attempts: attempt, usage: { ...session.usage } }
+      prompt = raw
+        ? `"${raw}" is not a legal move in this position. The legal moves are: ${legal.join(', ')}. Choose one of them and end with the line "MOVE: <your move>".`
+        : `I could not find the "MOVE: <your move>" line in your reply. Please answer again and end with it. The legal moves are: ${legal.join(', ')}.`
+    }
+    throw new Error(`El modelo no ha dado una jugada legal tras ${MAX_ATTEMPTS} intentos.`)
+  } catch (err) {
+    // Lo gastado en respuestas que no sirvieron también cuenta: viaja con el error.
+    throw Object.assign(err instanceof Error ? err : new Error(String(err)), { usage: { ...session.usage } })
   }
-  throw new Error(`El modelo no ha dado una jugada legal tras ${MAX_ATTEMPTS} intentos.`)
 }

@@ -5,7 +5,9 @@ export const CONNECT = ['https://api.anthropic.com', 'https://api.openai.com', '
 
 export const CSP = [
   "default-src 'self'",
-  "script-src 'self'",
+  // Stockfish es WebAssembly: hay que permitir compilarlo, y solo eso.
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self'",
   // La pieza que se arrastra se coloca con un estilo en línea.
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",

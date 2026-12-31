@@ -1,19 +1,27 @@
+import { moveNumber, sideAt } from '../game'
+
 interface Props {
   moves: string[]
+  /** FEN de partida si no es la posición inicial (cambia la numeración). */
+  start?: string
+  /** Signo de cada jugada según el análisis: «?!», «?» o «??». */
+  marks?: (string | undefined)[]
   /** Cuántas jugadas lleva la posición que se está viendo; null = la actual. */
   view: number | null
   onView: (ply: number | null) => void
 }
 
 /** Lista de jugadas en la que se puede pinchar para repasar posiciones anteriores. */
-export function MoveList({ moves, view, onView }: Props) {
+export function MoveList({ moves, start, marks, view, onView }: Props) {
   const total = moves.length
   const at = view ?? total
   const go = (ply: number) => onView(ply >= total ? null : Math.max(0, ply))
-  const rows: { n: number; plies: number[] }[] = []
+  // Si la partida empieza con negras, la primera fila deja vacío el hueco de las blancas.
+  const rows: { n: number; plies: (number | null)[] }[] = []
   moves.forEach((_, i) => {
-    if (i % 2 === 0) rows.push({ n: i / 2 + 1, plies: [i] })
-    else rows[rows.length - 1].plies.push(i)
+    if (sideAt(i, start) === 'w') rows.push({ n: moveNumber(i, start), plies: [i] })
+    else if (rows.length) rows[rows.length - 1].plies.push(i)
+    else rows.push({ n: moveNumber(i, start), plies: [null, i] })
   })
 
   return (
@@ -27,16 +35,23 @@ export function MoveList({ moves, view, onView }: Props) {
             {rows.map((row) => (
               <li key={row.n}>
                 <span className="n">{row.n}.</span>
-                {row.plies.map((i) => (
-                  <button
-                    key={i}
-                    className={at === i + 1 ? 'move on' : 'move'}
-                    aria-current={at === i + 1 ? 'step' : undefined}
-                    onClick={() => go(i + 1)}
-                  >
-                    {moves[i]}
-                  </button>
-                ))}
+                {row.plies.map((i) =>
+                  i === null ? (
+                    <span key="hueco" className="muted">
+                      …
+                    </span>
+                  ) : (
+                    <button
+                      key={i}
+                      className={at === i + 1 ? 'move on' : 'move'}
+                      aria-current={at === i + 1 ? 'step' : undefined}
+                      onClick={() => go(i + 1)}
+                    >
+                      {moves[i]}
+                      {marks?.[i] && <span className={`mark m${marks[i]!.length}${marks[i] === '?!' ? ' soft' : ''}`}>{marks[i]}</span>}
+                    </button>
+                  ),
+                )}
               </li>
             ))}
           </ol>
@@ -56,7 +71,7 @@ export function MoveList({ moves, view, onView }: Props) {
           </div>
           {view !== null && (
             <p className="muted small">
-              Viendo la posición tras {view === 0 ? 'el inicio' : `la jugada ${Math.ceil(view / 2)}${view % 2 ? '' : '…'}`}.{' '}
+              Viendo la posición {view === 0 ? 'de partida' : `tras ${moveNumber(view - 1, start)}${sideAt(view - 1, start) === 'w' ? '.' : '…'} ${moves[view - 1]}`}.{' '}
               <button className="link" onClick={() => onView(null)}>
                 Volver a la actual
               </button>

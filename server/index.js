@@ -57,7 +57,10 @@ function openBrowser() {
 if (stdio) {
   // `xess mcp`: servidor MCP por stdio para clientes que lanzan un proceso (p. ej. Claude Desktop).
   // Juega sobre la app que ya esté abierta; si no hay ninguna, la arranca aquí mismo.
-  const running = await fetch(`${URL_BASE}/api/app`).then((r) => r.ok, () => false)
+  // En ese puerto puede haber otra cosa escuchando: solo vale si responde como Xess.
+  const running = await fetch(`${URL_BASE}/api/app`)
+    .then((r) => r.json())
+    .then((info) => info?.app === true, () => false)
   if (!running) await serve()
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
   const { buildMcpServer, httpBackend } = await import('./mcp.js')

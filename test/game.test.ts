@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { buildPgn, formatCost, formatTokens, formatUsage, replay, resultOf, sideStats, statusText } from '../src/game'
+import {
+  buildPgn,
+  formatCost,
+  formatTokens,
+  formatUsage,
+  moveLabel,
+  movetext,
+  parsePosition,
+  replay,
+  resultOf,
+  sideAt,
+  sideStats,
+  statusText,
+} from '../src/game'
 
 const FOOLS_MATE = ['f3', 'e5', 'g4', 'Qh4#']
 
@@ -81,5 +94,45 @@ describe('recuentos', () => {
     expect(formatUsage({ input: 1200, output: 300, cost: 0.5, estimated: true })).toBe('1.2k → 300 tokens · ≈ $0.50')
     expect(formatUsage({ input: 0, output: 0 })).toBe('')
     expect(formatUsage(undefined)).toBe('')
+  })
+})
+
+describe('posición de partida', () => {
+  // Negras mueven, jugada 30.
+  const FEN = '6k1/5ppp/8/8/8/8/5PPP/3R2K1 b - - 0 30'
+
+  it('vacío es la posición inicial', () => {
+    expect(parsePosition('  ')).toEqual({ moves: [] })
+  })
+
+  it('acepta un FEN y numera desde donde toca', () => {
+    expect(parsePosition(` ${FEN} `)).toEqual({ start: FEN, moves: [] })
+    expect(sideAt(0, FEN)).toBe('b')
+    expect(moveLabel(0, FEN)).toBe('30…')
+    expect(moveLabel(1, FEN)).toBe('31.')
+    expect(movetext(['h6', 'Rd8+', 'Kh7'], FEN)).toBe('30... h6 31. Rd8+ Kh7')
+    expect(movetext(['e4', 'e5', 'Nf3'])).toBe('1. e4 e5 2. Nf3')
+    expect(replay(['h6'], 1, FEN).turn()).toBe('w')
+  })
+
+  it('acepta un PGN y sigue desde donde acaba', () => {
+    expect(parsePosition('1. e4 e5 2. Nf3 *')).toEqual({ start: undefined, moves: ['e4', 'e5', 'Nf3'] })
+    const pgn = buildPgn({ moves: ['h6', 'Rd8+'], white: 'A', black: 'B', start: FEN, notes: { 0: { comment: 'aire', thinking: '', seconds: 1, attempts: 1 } } })
+    expect(pgn).toContain(`[FEN "${FEN}"]`)
+    expect(pgn).toContain('30... h6 {aire} 31. Rd8+')
+    expect(parsePosition(pgn)).toEqual({ start: FEN, moves: ['h6', 'Rd8+'] })
+  })
+
+  it('rechaza lo que no es ni una cosa ni otra', () => {
+    expect(parsePosition('hola')).toBeNull()
+    expect(parsePosition('8/8/8/8/8/8/8/8 w - - 0 1')).toBeNull()
+  })
+
+  it('reparte el recuento por color según quién empieza, y cuenta lo gastado sin jugada', () => {
+    const note = { comment: '', thinking: '', seconds: 2, attempts: 1, usage: { input: 10, output: 5, cost: 0.01 } }
+    const stats = sideStats({ 0: note }, FEN, { b: { input: 100, output: 50, cost: 0.1, estimated: true }, w: { input: 7, output: 0 } })
+    expect(stats.b).toMatchObject({ moves: 1, input: 110, output: 55, estimated: true })
+    expect(stats.b.cost).toBeCloseTo(0.11)
+    expect(stats.w).toMatchObject({ moves: 0, input: 7, cost: null })
   })
 })

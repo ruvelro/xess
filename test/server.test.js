@@ -270,6 +270,37 @@ describe('herramientas MCP', () => {
   })
 })
 
+describe('comentarios de los agentes', () => {
+  it('se guardan con la jugada, por HTTP y por MCP, y se van al deshacer o reiniciar', async () => {
+    await app.call('/api/game/move', { move: 'e4', comment: '  Tomo el centro.\n' })
+    const joined = await app.mcp('join_game', { color: 'black', name: 'Claude' })
+    const seat = /seat token is (\w+)/.exec(joined.content[0].text)[1]
+    await app.mcp('make_move', { seat, move: 'e5', comment: 'Respondo igual.' })
+    await app.call('/api/game/move', { move: 'Nf3' })
+    expect((await app.call('/api/game')).data.comments).toEqual({ 0: 'Tomo el centro.', 1: 'Respondo igual.' })
+
+    await app.page('/api/game/undo')
+    await app.page('/api/game/undo')
+    expect((await app.call('/api/game')).data.comments).toEqual({ 0: 'Tomo el centro.' })
+
+    const home = app.home
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await app.close()
+    app = await start(home)
+    expect((await app.call('/api/game')).data.comments).toEqual({ 0: 'Tomo el centro.' })
+    await app.page('/api/game/reset')
+    expect((await app.call('/api/game')).data.comments).toEqual({})
+  })
+
+  it('un comentario larguísimo se recorta y uno que no es texto se ignora', async () => {
+    await app.call('/api/game/move', { move: 'e4', comment: 'x'.repeat(2000) })
+    await app.call('/api/game/move', { move: 'e5', comment: { no: 'texto' } })
+    const { comments } = (await app.call('/api/game')).data
+    expect(comments[0]).toHaveLength(500)
+    expect(comments[1]).toBeUndefined()
+  })
+})
+
 describe('ChatGPT sin sesión', () => {
   it('dice que no hay sesión y no guarda nada sensible', async () => {
     const info = (await app.call('/api/app')).data

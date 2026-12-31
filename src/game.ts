@@ -1,5 +1,5 @@
 // Lógica de la partida que no depende de React: reconstruir posiciones, resultado, PGN y recuentos.
-import { Chess } from 'chess.js'
+import { Chess, DEFAULT_POSITION, validateFen } from 'chess.js'
 import type { Usage } from './ai/types'
 
 export type Color = 'w' | 'b'
@@ -14,9 +14,44 @@ export interface Note {
 }
 export type Notes = Record<number, Note>
 
+/** Con qué color y en qué número de jugada empieza una partida (la normal o una posición dada en FEN). */
+export function firstMove(start?: string) {
+  const parts = (start || DEFAULT_POSITION).split(/\s+/)
+  return { black: parts[1] === 'b', number: Number(parts[5]) || 1 }
+}
+
+/** Color que hace el medio movimiento `ply` (0 = el primero de la partida). */
+export function sideAt(ply: number, start?: string): Color {
+  return (ply + (firstMove(start).black ? 1 : 0)) % 2 === 0 ? 'w' : 'b'
+}
+
+/** Número de jugada del medio movimiento `ply`. */
+export function moveNumber(ply: number, start?: string): number {
+  const first = firstMove(start)
+  return first.number + Math.floor((ply + (first.black ? 1 : 0)) / 2)
+}
+
+/** «12.» para las blancas y «12…» para las negras. */
+export const moveLabel = (ply: number, start?: string) =>
+  `${moveNumber(ply, start)}${sideAt(ply, start) === 'w' ? '.' : '…'}`
+
+/** Jugadas numeradas en una línea: «1. e4 e5 2. Nf3». */
+export function movetext(moves: string[], start?: string): string {
+  return moves
+    .map((san, ply) =>
+      sideAt(ply, start) === 'w' ? `${moveNumber(ply, start)}. ${san}` : ply === 0 ? `${moveNumber(ply, start)}... ${san}` : san,
+    )
+    .join(' ')
+}
+
 /** Posición tras las primeras `upTo` jugadas (todas si no se indica). Las que no encajen se ignoran. */
-export function replay(moves: string[], upTo = moves.length): Chess {
-  const chess = new Chess()
+export function replay(moves: string[], upTo = moves.length, start?: string): Chess {
+  let chess: Chess
+  try {
+    chess = new Chess(start || DEFAULT_POSITION)
+  } catch {
+    chess = new Chess()
+  }
   for (const san of moves.slice(0, upTo)) {
     try {
       chess.move(san)
@@ -25,6 +60,36 @@ export function replay(moves: string[], upTo = moves.length): Chess {
     }
   }
   return chess
+}
+
+/**
+ * Lee lo que el jugador pegue como punto de partida: un FEN (se empieza desde esa posición) o un
+ * PGN (se sigue desde donde acaba). Vacío es la posición inicial; null, que no se entiende.
+ */
+export function parsePosition(text: string): { start?: string; moves: string[] } | null {
+  const value = text.trim()
+  if (!value) return { moves: [] }
+  if (validateFen(value).ok) {
+    try {
+      new Chess(value)
+      return { start: value, moves: [] }
+    } catch {
+      return null
+    }
+  }
+  try {
+    const chess = new Chess()
+    chess.loadPgn(value)
+    const headers = chess.getHeaders()
+    const moves = chess.history()
+    const start = headers.FEN && headers.SetUp !== '0' ? headers.FEN : undefined
+    if (!moves.length && !start) return null
+    // Las jugadas tienen que poder repetirse tal cual desde el punto de partida.
+    if (replay(moves, moves.length, start).history().length !== moves.length) return null
+    return { start, moves }
+  } catch {
+    return null
+  }
 }
 
 export type Result = '1-0' | '0-1' | '1/2-1/2' | '*'
@@ -50,9 +115,9 @@ const pgnText = (value: string) => value.replace(/\\/g, '\\\\').replace(/"/g, '\
 const pgnComment = (value: string) => value.replace(/[{}]/g, '').replace(/\s+/g, ' ').trim()
 
 /** PGN completo: quién jugaba, resultado y lo que dijo cada modelo como comentario de su jugada. */
-export function buildPgn(opts: { moves: string[]; white: string; black: string; notes?: Notes; date?: Date }): string {
-  const { moves, white, black, notes = {}, date = new Date() } = opts
-  const result = resultOf(replay(moves))
+export function buildPgn(opts: { moves: string[]; white: string; black: string; notes?: Notes; date?: Date; start?: string }): string {
+  const { moves, white, black, notes = {}, date = new Date(), start } = opts
+  const result = resultOf(replay(moves, moves.length, start))
   const day = `${date.getFullYear()}.${String(date.getMonth() + 1).padStart(2, '0')}.${String(date.getDate()).padStart(2, '0')}`
   const headers = [
     ['Event', 'Partida en Xess'],
@@ -62,13 +127,14 @@ export function buildPgn(opts: { moves: string[]; white: string; black: string; 
     ['White', white],
     ['Black', black],
     ['Result', result],
+    ...(start ? [['SetUp', '1'], ['FEN', start]] : []),
   ].map(([key, value]) => `[${key} "${pgnText(value)}"]`)
 
   const tokens: string[] = []
   let afterComment = false
   moves.forEach((san, ply) => {
-    if (ply % 2 === 0) tokens.push(`${ply / 2 + 1}.`)
-    else if (afterComment) tokens.push(`${Math.floor(ply / 2) + 1}...`)
+    if (sideAt(ply, start) === 'w') tokens.push(`${moveNumber(ply, start)}.`)
+    else if (afterComment || ply === 0) tokens.push(`${moveNumber(ply, start)}...`)
     tokens.push(san)
     const comment = pgnComment(notes[ply]?.comment ?? '')
     afterComment = !!comment
@@ -102,12 +168,15 @@ export interface SideStats {
   estimated: boolean
 }
 
-/** Recuento por color de lo que han hecho los modelos en la partida. */
-export function sideStats(notes: Notes): Record<Color, SideStats> {
+/**
+ * Recuento por color de lo que han hecho los modelos en la partida. `lost` es lo gastado en
+ * respuestas que no acabaron en jugada (errores, tiempo agotado, pausas): cuenta en tokens y coste.
+ */
+export function sideStats(notes: Notes, start?: string, lost: Partial<Record<Color, Usage>> = {}): Record<Color, SideStats> {
   const empty = (): SideStats => ({ moves: 0, retries: 0, seconds: 0, input: 0, output: 0, cost: null, estimated: false })
   const out = { w: empty(), b: empty() }
   for (const [ply, note] of Object.entries(notes)) {
-    const side = out[Number(ply) % 2 === 0 ? 'w' : 'b']
+    const side = out[sideAt(Number(ply), start)]
     side.moves++
     side.retries += note.attempts - 1
     side.seconds += note.seconds
@@ -115,6 +184,14 @@ export function sideStats(notes: Notes): Record<Color, SideStats> {
     side.output += note.usage?.output ?? 0
     if (note.usage?.cost != null) side.cost = (side.cost ?? 0) + note.usage.cost
     if (note.usage?.estimated) side.estimated = true
+  }
+  for (const color of ['w', 'b'] as const) {
+    const usage = lost[color]
+    if (!usage) continue
+    out[color].input += usage.input
+    out[color].output += usage.output
+    if (usage.cost != null) out[color].cost = (out[color].cost ?? 0) + usage.cost
+    if (usage.estimated) out[color].estimated = true
   }
   return out
 }

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { requestMove, tryMove } from '../ai/engine'
 import { estimateCost } from '../ai/pricing'
+import type { ModelInfo, Usage } from '../ai/types'
 import { describeError } from '../errors'
-import { replay, type Color, type Notes } from '../game'
-import { clearGame, loadGame, saveGame, type Keys, type PlayerConfig } from '../store'
+import { replay, sideAt, type Color, type Notes } from '../game'
+import { clearGame, loadGame, newId, saveGame, type Keys, type PlayerConfig, type SavedGame } from '../store'
 import type { ModelsState } from './useConnections'
 
 /** Lo que el modelo va escribiendo mientras piensa la jugada. */
@@ -17,6 +18,7 @@ export interface Live {
 interface Options {
   /** Se está jugando esta partida (y no la compartida ni la pantalla de configuración). */
   active: boolean
+  /** Quién juega con cada color según la configuración; en una serie pueden ir cambiados. */
   players: Record<Color, PlayerConfig>
   models: ModelsState
   keys: Keys
@@ -25,15 +27,47 @@ interface Options {
   pauseEvery: number
 }
 
-const sideAt = (ply: number): Color => (ply % 2 === 0 ? 'w' : 'b')
+/** Cómo empieza una partida nueva. */
+export interface Opening {
+  start?: string
+  moves?: string[]
+  swapped?: boolean
+}
+
+/** Con clave de Anthropic u OpenAI el coste no viene en la respuesta: se estima con el precio de lista. */
+function priced(usage: Usage, model: ModelInfo): Usage {
+  return usage.cost == null && model.pricing && (usage.input || usage.output)
+    ? { ...usage, cost: estimateCost(model.pricing, usage), estimated: true }
+    : usage
+}
+
+function add(a: Usage | undefined, b: Usage): Usage {
+  return {
+    input: (a?.input ?? 0) + b.input,
+    output: (a?.output ?? 0) + b.output,
+    ...(a?.cost != null || b.cost != null ? { cost: (a?.cost ?? 0) + (b.cost ?? 0) } : {}),
+    ...(a?.estimated || b.estimated ? { estimated: true } : {}),
+  }
+}
 
 /** Partida que vive en este navegador: jugadas, turnos de los modelos, pausa y guardado. */
-export function useLocalGame({ active, players, models, keys, giveLegalMoves, maxSeconds, pauseEvery }: Options) {
+export function useLocalGame({ active, players: configured, models, keys, giveLegalMoves, maxSeconds, pauseEvery }: Options) {
   const [saved] = useState(loadGame)
+  const [game, setGame] = useState<Pick<SavedGame, 'id' | 'start' | 'swapped'>>(() => ({
+    id: saved?.id ?? newId(),
+    start: saved?.start,
+    swapped: saved?.swapped ?? false,
+  }))
   const [moves, setMoves] = useState<string[]>(saved?.moves ?? [])
   const [notes, setNotes] = useState<Notes>(saved?.notes ?? {})
+  const [lost, setLost] = useState<SavedGame['lost']>(saved?.lost ?? {})
   const [live, setLive] = useState<Live | null>(null)
   const [aiError, setAiError] = useState('')
+  const { start, swapped } = game
+  const players = useMemo(
+    () => (swapped ? { w: configured.b, b: configured.w } : configured),
+    [configured, swapped],
+  )
   const bothAi = players.w.kind === 'ai' && players.b.kind === 'ai'
   const anyAi = players.w.kind === 'ai' || players.b.kind === 'ai'
   // Una partida recuperada no gasta nada hasta que el jugador lo pida.
@@ -41,7 +75,7 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
     saved?.moves.length && anyAi ? 'restored' : false,
   )
 
-  const chess = useMemo(() => replay(moves), [moves])
+  const chess = useMemo(() => replay(moves, moves.length, start), [moves, start])
   const over = chess.isGameOver()
   const turn = chess.turn()
   const player = players[turn]
@@ -52,7 +86,16 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
   const aiToMove = active && !over && !paused && player.kind === 'ai'
   const error = aiError || (aiToMove && !model && !waitingModels ? 'El modelo elegido ya no está disponible.' : '')
 
+  // La petición en curso no debe repetirse (y pagarse dos veces) porque la lista de modelos o las
+  // claves se hayan vuelto a cargar: lo que se usa se lee de aquí y el efecto solo mira el id.
+  const latest = useRef({ model, player, keys })
   useEffect(() => {
+    latest.current = { model, player, keys }
+  })
+  const modelId = model?.id
+
+  useEffect(() => {
+    const { model, player, keys } = latest.current
     if (!aiToMove || aiError || !model || player.kind !== 'ai') return
     const ctrl = new AbortController()
     let timedOut = false
@@ -65,6 +108,7 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
     const startedAt = Date.now()
     const history = chess.history()
     const ply = history.length
+    const side = chess.turn()
     let thinking = ''
 
     requestMove({
@@ -73,6 +117,7 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
       effort: player.effort,
       fen: chess.fen(),
       history,
+      start,
       giveLegalMoves,
       signal: ctrl.signal,
       onThinking: (d) => {
@@ -86,10 +131,6 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
       .then((res) => {
         if (ctrl.signal.aborted) return
         setMoves([...history, res.san])
-        const usage =
-          res.usage.cost == null && model.pricing && (res.usage.input || res.usage.output)
-            ? { ...res.usage, cost: estimateCost(model.pricing, res.usage), estimated: true }
-            : res.usage
         setNotes((n) => ({
           ...n,
           [ply]: {
@@ -97,7 +138,7 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
             thinking,
             seconds: Math.round((Date.now() - startedAt) / 1000),
             attempts: res.attempts,
-            usage,
+            usage: priced(res.usage, model),
           },
         }))
         setLive(null)
@@ -105,6 +146,9 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
         if (bothAi && pauseEvery && (ply + 1) % (pauseEvery * 2) === 0) setPaused('auto')
       })
       .catch((err) => {
+        // Lo que ya se había gastado cuenta aunque no haya salido jugada (error, tiempo o pausa).
+        const spent = (err as { usage?: Usage } | null)?.usage
+        if (spent && (spent.input || spent.output)) setLost((l) => ({ ...l, [side]: add(l[side], priced(spent, model)) }))
         if (ctrl.signal.aborted && !timedOut) return
         setLive(null)
         setAiError(
@@ -117,11 +161,11 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
       clearTimeout(timer)
       ctrl.abort()
     }
-  }, [aiToMove, aiError, model, player, chess, keys, giveLegalMoves, maxSeconds, bothAi, pauseEvery])
+  }, [aiToMove, aiError, modelId, chess, start, giveLegalMoves, maxSeconds, bothAi, pauseEvery])
 
   useEffect(() => {
-    if (active) saveGame({ moves, notes })
-  }, [active, moves, notes])
+    if (active) saveGame({ ...game, moves, notes, lost })
+  }, [active, game, moves, notes, lost])
 
   /** Jugada de una persona, escrita o hecha en el tablero. Devuelve false si no es legal. */
   function play(text: string) {
@@ -131,9 +175,12 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
     return true
   }
 
-  function reset() {
-    setMoves([])
+  /** Partida nueva; si no se dice otra cosa, desde la posición inicial y con los colores de la configuración. */
+  function restart(opening: Opening = {}) {
+    setGame({ id: newId(), start: opening.start, swapped: opening.swapped ?? false })
+    setMoves(opening.moves ?? [])
     setNotes({})
+    setLost({})
     setAiError('')
     setLive(null)
     setPaused(false)
@@ -143,7 +190,7 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
   function undo() {
     let n = moves.length - 1
     if (n < 0) return
-    while (n > 0 && players[sideAt(n)].kind === 'ai') n--
+    while (n > 0 && players[sideAt(n, start)].kind === 'ai') n--
     setMoves(moves.slice(0, n))
     setNotes((all) => Object.fromEntries(Object.entries(all).filter(([ply]) => Number(ply) < n)))
     setAiError('')
@@ -156,8 +203,13 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
   }
 
   return {
+    id: game.id,
+    start,
+    swapped,
+    players,
     moves,
     notes,
+    lost,
     chess,
     live,
     error,
@@ -165,10 +217,10 @@ export function useLocalGame({ active, players, models, keys, giveLegalMoves, ma
     anyAi,
     play,
     undo,
-    restart: reset,
+    restart,
     /** Abandona la partida: no queda nada guardado. */
     discard() {
-      reset()
+      restart()
       clearGame()
     },
     pause,

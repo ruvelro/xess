@@ -1,3 +1,5 @@
+import { createReadStream, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import type { Plugin } from 'vite'
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
@@ -28,8 +30,36 @@ const csp: Plugin = {
   ],
 }
 
+// Stockfish va aparte, sin pasar por el empaquetador: es un programa GPL que la página arranca
+// como worker. Se copia tal cual, con su licencia, a `engine/`.
+const ENGINE: Record<string, [file: string, type: string]> = {
+  'stockfish.js': ['src/stockfish.js', 'text/javascript'],
+  'stockfish.wasm': ['src/stockfish.wasm', 'application/wasm'],
+  'LICENSE.txt': ['Copying.txt', 'text/plain; charset=utf-8'],
+}
+const enginePath = (file: string) => fileURLToPath(new URL(`./node_modules/stockfish/${file}`, import.meta.url))
+
+const engine: Plugin = {
+  name: 'xess-engine',
+  configureServer(server) {
+    server.middlewares.use((req, res, next) => {
+      const entry = ENGINE[/^\/engine\/([\w.]+)$/.exec((req.url ?? '').split(/[?#]/)[0])?.[1] ?? '']
+      if (!entry) return next()
+      res.setHeader('Content-Type', entry[1])
+      createReadStream(enginePath(entry[0])).on('error', next).pipe(res)
+    })
+  },
+  generateBundle() {
+    for (const [name, [file]] of Object.entries(ENGINE)) {
+      this.emitFile({ type: 'asset', fileName: `engine/${name}`, source: readFileSync(enginePath(file)) })
+    }
+  },
+}
+
 export default defineConfig({
-  plugins: [react(), csp, asApp && localApp],
+  // Rutas relativas: la misma compilación sirve en la raíz (app local) y en una subcarpeta (GitHub Pages).
+  base: './',
+  plugins: [react(), csp, engine, asApp && localApp],
   // 3000 es el puerto que OpenRouter admite como retorno OAuth en local, y
   // ChatGPT exige volver a 127.0.0.1.
   server: { port: PORT, strictPort: true, host: asApp ? '127.0.0.1' : undefined },

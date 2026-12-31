@@ -30,7 +30,7 @@ function describe(state, note = '') {
 const color = z.enum(['white', 'black']).describe('The side you are playing.')
 
 /**
- * @param backend acceso a la partida: `state()`, `join(color, name)`, `seat(token)`, `move(text, token)`,
+ * @param backend acceso a la partida: `state()`, `join(color, name)`, `seat(token)`, `move(text, token, comment)`,
  *   `leave(token)`, `reset(token)` y `wait(color, seconds)`.
  */
 export function buildMcpServer(backend) {
@@ -38,7 +38,7 @@ export function buildMcpServer(backend) {
     { name: 'xess', version },
     {
       instructions:
-        'Xess is a chess board shared with a person watching in a browser and possibly another assistant playing the other side. Ask which color you play if you were not told. First call join_game once to claim that color; it returns a seat token that only you hold. Then, on each of your turns: call wait_for_turn with your color, read the position, and call make_move with your seat token. Keep going until the game is over. Never claim or play the other color.',
+        'Xess is a chess board shared with a person watching in a browser and possibly another assistant playing the other side. Ask which color you play if you were not told. First call join_game once to claim that color; it returns a seat token that only you hold. Then, on each of your turns: call wait_for_turn with your color, read the position, and call make_move with your seat token (add a short comment about your idea if you like). Keep going until the game is over. Never claim or play the other color.',
     },
   )
 
@@ -82,16 +82,21 @@ export function buildMcpServer(backend) {
       inputSchema: {
         seat: z.string().describe('The seat token join_game gave you.'),
         move: z.string().describe('The move, e.g. "Nf3".'),
+        comment: z
+          .string()
+          .max(500)
+          .optional()
+          .describe('Optional: one or two sentences about the idea behind the move, shown to the person next to the board and saved in the PGN.'),
       },
     },
-    async ({ seat, move }) => {
+    async ({ seat, move, comment }) => {
       const mine = await backend.seat(seat)
       const before = await backend.state()
       if (!mine) return { ...describe(before, 'That seat token is not valid (the seat may have been freed). Call join_game to claim your color.'), isError: true }
       if (before.status === 'playing' && before.turn !== mine) {
         return { ...describe(before, `It is ${before.turn}'s turn, not yours. Call wait_for_turn first.`), isError: true }
       }
-      const result = await backend.move(move, seat)
+      const result = await backend.move(move, seat, comment)
       if (result.error) return { ...describe(result.state, `"${move}" is not legal in this position.`), isError: true }
       return describe(result.state, `Played ${result.state.moves.at(-1)}.`)
     },
@@ -160,8 +165,8 @@ export function httpBackend(base) {
   }
   return {
     state: () => call('/api/game'),
-    async move(text, seat) {
-      const body = await call('/api/game/move', { move: text, seat })
+    async move(text, seat, comment) {
+      const body = await call('/api/game/move', { move: text, seat, comment })
       return body.error ? { error: body.code ?? 'illegal', state: body } : { state: body }
     },
     async join(mine, name) {

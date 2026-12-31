@@ -1,17 +1,35 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { Square } from 'chess.js'
 import { EFFORT_LABELS, PROVIDERS } from './ai'
+import { AnalysisCard } from './components/AnalysisCard'
 import { Board } from './components/Board'
 import { Connections } from './components/Connections'
+import { EvalBar } from './components/EvalBar'
+import { History } from './components/History'
 import { ModelFeed } from './components/ModelFeed'
 import { MoveInput } from './components/MoveInput'
 import { MoveList } from './components/MoveList'
 import { PlayerSetup } from './components/PlayerSetup'
-import { buildPgn, replay, statusText, type Color } from './game'
+import { SeriesTable } from './components/SeriesTable'
+import { buildPgn, parsePosition, replay, resultOf, sideStats, statusText, type Color } from './game'
+import { useAnalysis } from './hooks/useAnalysis'
 import { useConnections } from './hooks/useConnections'
 import { useLocalGame } from './hooks/useLocalGame'
 import { useSharedGame } from './hooks/useSharedGame'
-import { loadGame, loadSetup, saveSetup, type PlayerConfig, type Setup } from './store'
+import {
+  loadGame,
+  loadHistory,
+  loadSeries,
+  loadSetup,
+  removeFromHistory,
+  saveSeries,
+  saveSetup,
+  saveToHistory,
+  type HistoryGame,
+  type PlayerConfig,
+  type Series,
+  type Setup,
+} from './store'
 
 const HUMAN: PlayerConfig = { kind: 'human' }
 const HUMANS: Record<Color, PlayerConfig> = { w: HUMAN, b: HUMAN }
@@ -31,6 +49,9 @@ const TIME_LIMITS = [
   [600, '10 minutos'],
   [1800, '30 minutos'],
 ] as const
+const SERIES_GAMES = [1, 2, 4, 6, 10, 20] as const
+/** Segundos entre una partida de la serie y la siguiente, para que dé tiempo a ver cómo acabó. */
+const NEXT_GAME_SECONDS = 4
 const PAUSE_EVERY = [
   [0, 'Nunca'],
   [10, 'Cada 10 jugadas'],
@@ -60,6 +81,10 @@ export default function App() {
   const [flipped, setFlipped] = useState(false)
   const [viewPly, setViewPly] = useState<number | null>(null)
   const [copied, setCopied] = useState(false)
+  const [finishedGames, setFinishedGames] = useState(loadHistory)
+  // Partida terminada que se está repasando, si se ha abierto alguna del historial.
+  const [review, setReview] = useState<HistoryGame | null>(null)
+  const [series, setSeries] = useState<Series | null>(loadSeries)
 
   const { keys, models, app, appChecked, connected, connect, disconnect, chatgptLogout } = useConnections({
     onNotice: setNotice,
@@ -74,29 +99,43 @@ export default function App() {
 
   // En una partida compartida mueven quienes estén mirando (personas o agentes), no este navegador.
   const shared = !!app && setup.shared
-  const players: Record<Color, PlayerConfig> = shared ? HUMANS : setup
+  const configured: Record<Color, PlayerConfig> = shared ? HUMANS : setup
   const local = useLocalGame({
-    active: phase === 'playing' && !shared,
-    players,
+    active: phase === 'playing' && !shared && !review,
+    players: configured,
     models,
     keys,
     giveLegalMoves: setup.giveLegalMoves,
     maxSeconds: setup.maxSeconds,
     pauseEvery: setup.pauseEvery,
   })
-  const remote = useSharedGame(phase === 'playing' && shared, setNotice)
+  const remote = useSharedGame(phase === 'playing' && shared && !review, setNotice)
   const game = shared ? remote : local
-  const { moves, chess } = game
+  // En una serie los colores se alternan: quién juega cada uno lo sabe la partida, no la configuración.
+  const players: Record<Color, PlayerConfig> = review || shared ? HUMANS : local.players
+  const moves = review ? review.moves : game.moves
+  const start = review ? review.start : shared ? undefined : local.start
+  const reviewed = useMemo(() => review && replay(review.moves, review.moves.length, review.start), [review])
+  const chess = reviewed ?? game.chess
+  const notes = review ? review.notes : game.notes
   const seats = remote.seats
+  const inGame = phase === 'playing' || !!review
+  const analysis = useAnalysis(moves, start, inGame && setup.analysis)
 
   // ── Configuración ─────────────────────────────────────────────────────────
 
   const modelOf = (p: PlayerConfig) =>
     p.kind === 'ai' ? models[p.provider].list.find((m) => m.id === p.modelId) : undefined
-  const ready = COLORS.every((c) => players[c].kind === 'human' || modelOf(players[c]))
-  const bothAi = players.w.kind === 'ai' && players.b.kind === 'ai'
+  const bothAi = configured.w.kind === 'ai' && configured.b.kind === 'ai'
+  // De dónde arranca la partida: la posición inicial, un FEN o el final de un PGN pegado.
+  const opening = useMemo(() => (shared ? { moves: [] } : parsePosition(setup.position)), [shared, setup.position])
+  const openingOver = useMemo(
+    () => !!opening && (!!opening.start || opening.moves.length > 0) && replay(opening.moves, opening.moves.length, opening.start).isGameOver(),
+    [opening],
+  )
+  const ready = COLORS.every((c) => configured[c].kind === 'human' || modelOf(configured[c])) && !!opening && !openingOver
   const loadingSaved = COLORS.some((c) => {
-    const p = players[c]
+    const p = configured[c]
     if (p.kind !== 'ai') return false
     const status = models[p.provider].status
     if (p.provider === 'chatgpt' && !appChecked) return true
@@ -104,7 +143,7 @@ export default function App() {
   })
   // Por qué no se puede empezar: un color tiene elegido un modelo que ahora no está al alcance.
   const blocked = COLORS.flatMap((c) => {
-    const p = players[c]
+    const p = configured[c]
     if (p.kind !== 'ai' || modelOf(p) || loadingSaved) return []
     const side = c === 'w' ? 'Las blancas' : 'Las negras'
     const label = PROVIDERS[p.provider].label
@@ -115,23 +154,32 @@ export default function App() {
     return [`${side} no tienen un modelo elegido, o el que tenían ya no está disponible.`]
   })
 
-  function playerName(c: Color) {
-    const p = players[c]
-    if (shared) return `${c === 'w' ? 'Blancas' : 'Negras'}${seats[c] ? ` · ${seats[c]}` : ''}`
+  function configName(p: PlayerConfig) {
     if (p.kind === 'human') return 'Humano'
     const name = modelOf(p)?.name ?? p.modelId
     return p.effort ? `${name} · ${EFFORT_LABELS[p.effort] ?? p.effort}` : name
+  }
+  // Los dos participantes de una serie, en el orden de la configuración; si son el mismo modelo, se distinguen.
+  const seriesNames: [string, string] = [configName(setup.w), configName(setup.b)]
+  if (seriesNames[0] === seriesNames[1]) seriesNames.forEach((name, i) => (seriesNames[i] = `${name} (${i ? 'B' : 'A'})`))
+
+  function playerName(c: Color) {
+    const p = players[c]
+    if (review) return c === 'w' ? review.white : review.black
+    if (series && !shared) return seriesNames[(c === 'w') !== local.swapped ? 0 : 1]
+    if (shared) return `${c === 'w' ? 'Blancas' : 'Negras'}${seats[c] ? ` · ${seats[c]}` : ''}`
+    return configName(p)
   }
 
   // ── Partida ───────────────────────────────────────────────────────────────
 
   // Repaso: se puede mirar cualquier posición anterior sin tocar la partida.
   const view = viewPly !== null && viewPly < moves.length ? viewPly : null
-  const shown = useMemo(() => (view === null ? chess : replay(moves, view)), [chess, moves, view])
+  const shown = useMemo(() => (view === null ? chess : replay(moves, view, start)), [chess, moves, view, start])
   const total = moves.length
 
   useEffect(() => {
-    if (phase !== 'playing') return
+    if (!inGame) return
     function onKey(e: KeyboardEvent) {
       if (e.altKey || e.ctrlKey || e.metaKey) return
       // En el tablero las flechas mueven el foco entre casillas, y en un campo, el cursor.
@@ -146,7 +194,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [phase, total])
+  }, [inGame, total])
 
   const over = chess.isGameOver()
   const turn = chess.turn()
@@ -157,14 +205,87 @@ export default function App() {
   // Un color reclamado por un agente solo lo mueve ese agente.
   const claimed = shared && !!seats[turn]
   const movable =
-    phase === 'playing' && view === null && !over && players[turn].kind === 'human' && !claimed ? turn : null
+    phase === 'playing' && !review && view === null && !over && players[turn].kind === 'human' && !claimed ? turn : null
   const orientation = flipped ? (base === 'w' ? 'b' : 'w') : base
-  const paused = !shared && !over && local.paused
+  const paused = !shared && !review && !over && local.paused
 
   const play = (text: string) => game.play(text)
 
+  // ── Partidas terminadas y serie ───────────────────────────────────────────
+
+  const finished = phase === 'playing' && !shared && !review && over && total > 0
+  const gameId = local.id
+  const recorded = !!series?.games.some((g) => g.id === gameId)
+  const seriesLeft = series ? series.total - series.games.length : 0
+  const waitingNext = finished && recorded && seriesLeft > 0
+
+  // Al acabar, la partida pasa al historial y, si es de una serie, a su marcador. Ir por el
+  // identificador de la partida hace que recargar la página no la apunte dos veces.
+  useEffect(() => {
+    if (!finished) return
+    const white = playerName('w')
+    const black = playerName('b')
+    const result = resultOf(chess)
+    // Guardar la partida es justo sincronizar con algo de fuera (el almacenamiento del navegador).
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setFinishedGames(saveToHistory({ id: gameId, date: Date.now(), white, black, result, start, moves, notes }))
+    if (!series || recorded || series.games.length >= series.total) return
+    const next: Series = {
+      ...series,
+      games: [
+        ...series.games,
+        {
+          id: gameId,
+          swapped: local.swapped,
+          result,
+          plies: total,
+          pgn: buildPgn({ moves, white, black, notes, start }),
+          stats: sideStats(notes, start, local.lost),
+        },
+      ],
+    }
+    setSeries(next)
+    saveSeries(next)
+    // Solo al terminar cada partida: lo demás que se lee aquí ya es definitivo en ese momento.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [finished, gameId])
+
+  function startGame(swapped: boolean) {
+    setViewPly(null)
+    local.restart({ start: opening?.start, moves: opening?.moves, swapped })
+  }
+  const nextGame = () => startGame((series?.games.length ?? 0) % 2 === 1)
+
+  // La siguiente partida de la serie empieza sola, salvo tras recargar la página: una partida
+  // recuperada no gasta nada hasta que alguien lo pida.
+  const autoNext = waitingNext && !local.paused
+  useEffect(() => {
+    if (!autoNext) return
+    const timer = setTimeout(nextGame, NEXT_GAME_SECONDS * 1000)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoNext, gameId])
+
+  function leave() {
+    if (review) return setReview(null)
+    if (!shared) {
+      local.discard()
+      setSeries(null)
+      saveSeries(null)
+    }
+    setFlipped(false)
+    setPhase('setup')
+  }
+
   async function copyPgn() {
-    const pgn = buildPgn({ moves, white: playerName('w'), black: playerName('b'), notes: shared ? {} : local.notes })
+    const pgn = buildPgn({
+      moves,
+      white: playerName('w'),
+      black: playerName('b'),
+      notes,
+      start,
+      date: review ? new Date(review.date) : undefined,
+    })
     try {
       await navigator.clipboard.writeText(pgn)
       setCopied(true)
@@ -211,7 +332,7 @@ export default function App() {
         </p>
       )}
 
-      {phase === 'setup' ? (
+      {!inGame ? (
         <main className="setup">
           <div className="intro">
             <h2>Juega al ajedrez contra el modelo que elijas</h2>
@@ -280,6 +401,18 @@ export default function App() {
                   </label>
                   {bothAi && (
                     <label>
+                      Partidas seguidas
+                      <select value={setup.games} onChange={(e) => updateSetup({ games: Number(e.target.value) })}>
+                        {SERIES_GAMES.map((n) => (
+                          <option key={n} value={n}>
+                            {n === 1 ? 'Una sola' : `Serie de ${n}, alternando colores`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {bothAi && (
+                    <label>
                       Pausa automática
                       <select
                         value={setup.pauseEvery}
@@ -295,6 +428,29 @@ export default function App() {
                   )}
                 </div>
               )}
+              <label className="position">
+                Posición de partida
+                <textarea
+                  rows={setup.position.includes('\n') ? 4 : 1}
+                  spellCheck={false}
+                  placeholder="Vacío: la posición inicial. O pega un FEN, o un PGN para seguir desde donde acaba."
+                  value={setup.position}
+                  onChange={(e) => updateSetup({ position: e.target.value })}
+                />
+                {!opening && (
+                  <span className="error-text" role="alert">
+                    No es un FEN ni un PGN válido.
+                  </span>
+                )}
+                {opening && openingOver && (
+                  <span className="error-text" role="alert">
+                    En esa posición la partida ya ha terminado.
+                  </span>
+                )}
+                {opening && !openingOver && opening.moves.length > 0 && (
+                  <span>Se seguirá desde la jugada {Math.ceil((opening.moves.length + 1) / 2)} de ese PGN.</span>
+                )}
+              </label>
             </>
           )}
           <button
@@ -302,7 +458,12 @@ export default function App() {
             disabled={!ready}
             onClick={() => {
               // A una partida compartida se entra tal como esté; no se reinicia al unirse.
-              if (!shared) local.restart()
+              if (!shared) {
+                const next = bothAi && setup.games > 1 ? { total: setup.games, games: [] } : null
+                setSeries(next)
+                saveSeries(next)
+                startGame(false)
+              }
               setViewPly(null)
               setFlipped(false)
               setPhase('playing')
@@ -315,20 +476,32 @@ export default function App() {
               {reason}
             </p>
           ))}
+          <History
+            games={finishedGames}
+            onOpen={(game) => {
+              setViewPly(null)
+              setFlipped(false)
+              setReview(game)
+            }}
+            onDelete={(id) => setFinishedGames(removeFromHistory(id))}
+          />
         </main>
       ) : (
         <main className="game">
           <div className="board-col">
             {nameplate(orientation === 'w' ? 'b' : 'w')}
-            <Board
-              // Cada posición estrena tablero: no quedan selecciones ni coronaciones a medias.
-              key={`${total}:${view ?? 'actual'}`}
-              chess={shown}
-              orientation={orientation}
-              movable={movable}
-              lastMove={last ? { from: last.from, to: last.to } : null}
-              onMove={(from: Square, to: Square, promotion?: string) => void play(`${from}${to}${promotion ?? ''}`)}
-            />
+            <div className="board-row">
+              {setup.analysis && <EvalBar cp={analysis.evals[view ?? total]} orientation={orientation} />}
+              <Board
+                // Cada posición estrena tablero: no quedan selecciones ni coronaciones a medias.
+                key={`${total}:${view ?? 'actual'}`}
+                chess={shown}
+                orientation={orientation}
+                movable={movable}
+                lastMove={last ? { from: last.from, to: last.to } : null}
+                onMove={(from: Square, to: Square, promotion?: string) => void play(`${from}${to}${promotion ?? ''}`)}
+              />
+            </div>
             {nameplate(orientation)}
           </div>
 
@@ -337,13 +510,31 @@ export default function App() {
               {statusText(chess)}
             </p>
 
+            {review && (
+              <p className="banner" role="status">
+                Repasando una partida terminada.
+              </p>
+            )}
+
+            {waitingNext && (
+              <div className="banner" role="status">
+                <p>
+                  Partida {series!.games.length} de {series!.total} terminada.{' '}
+                  {autoNext ? 'La siguiente empieza enseguida.' : 'La siguiente no empieza hasta que lo pidas.'}
+                </p>
+                <button className="primary" onClick={nextGame}>
+                  Siguiente partida
+                </button>
+              </div>
+            )}
+
             {remote.offline && (
               <p className="banner bad" role="alert">
                 Sin conexión con la app local: el tablero puede estar atrasado. Reintentando…
               </p>
             )}
 
-            {!shared && local.error && !paused && (
+            {!shared && !review && local.error && !paused && (
               <div className="banner bad" role="alert">
                 <p>{local.error}</p>
                 <button onClick={local.retry}>Reintentar</button>
@@ -365,7 +556,7 @@ export default function App() {
               </div>
             )}
 
-            {!shared && local.live && (
+            {!shared && !review && local.live && (
               <section className="card live">
                 <h3>
                   <span className="pulse" /> {playerName(turn)} está pensando · <Elapsed since={local.live.startedAt} />
@@ -378,13 +569,37 @@ export default function App() {
 
             {movable && <MoveInput key={total} legalMoves={chess.moves()} onSubmit={play} />}
 
-            <MoveList moves={moves} view={view} onView={setViewPly} />
+            <MoveList
+              moves={moves}
+              start={start}
+              marks={setup.analysis ? analysis.grades.map((g) => g?.mark) : undefined}
+              view={view}
+              onView={setViewPly}
+            />
 
-            {!shared && <ModelFeed notes={local.notes} moves={moves} names={{ w: playerName('w'), b: playerName('b') }} />}
+            {series && !shared && !review && <SeriesTable series={series} names={seriesNames} />}
+
+            <AnalysisCard
+              enabled={setup.analysis}
+              onToggle={(on) => updateSetup({ analysis: on })}
+              summary={analysis.summary}
+              names={{ w: playerName('w'), b: playerName('b') }}
+              pending={analysis.pending}
+              failed={analysis.failed}
+            />
+
+            <ModelFeed
+              notes={notes}
+              moves={moves}
+              names={{ w: playerName('w'), b: playerName('b') }}
+              start={start}
+              lost={shared || review ? undefined : local.lost}
+              plain={shared}
+            />
 
             <div className="actions">
-              {!shared && local.anyAi && !over && !paused && <button onClick={local.pause}>Pausar</button>}
-              {hasHuman && (
+              {!shared && !review && local.anyAi && !over && !paused && <button onClick={local.pause}>Pausar</button>}
+              {hasHuman && !review && (
                 <button
                   onClick={() => {
                     setViewPly(null)
@@ -399,23 +614,25 @@ export default function App() {
               <button onClick={() => void copyPgn()} disabled={!total}>
                 {copied ? 'Copiado ✓' : 'Copiar PGN'}
               </button>
+              {!review && (
+                <button
+                  onClick={() => {
+                    setViewPly(null)
+                    // Reiniciar repite la partida en curso: misma posición de partida y mismos colores.
+                    if (shared) remote.restart()
+                    else startGame(local.swapped)
+                  }}
+                >
+                  Reiniciar
+                </button>
+              )}
               <button
                 onClick={() => {
                   setViewPly(null)
-                  game.restart()
+                  leave()
                 }}
               >
-                Reiniciar
-              </button>
-              <button
-                onClick={() => {
-                  if (!shared) local.discard()
-                  setViewPly(null)
-                  setFlipped(false)
-                  setPhase('setup')
-                }}
-              >
-                {shared ? 'Salir' : 'Cambiar rival'}
+                {review ? 'Volver' : shared ? 'Salir' : 'Cambiar rival'}
               </button>
             </div>
           </aside>

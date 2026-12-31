@@ -62,7 +62,13 @@ export const openrouterProvider: Provider = {
             usage.output += spent.completion_tokens ?? 0
             if (typeof spent.cost === 'number') usage.cost = (usage.cost ?? 0) + spent.cost
           }
-          const delta = chunk.choices[0]?.delta as
+          // Un fallo a mitad de respuesta llega como un fragmento más, con `error` en vez de texto.
+          const failure = (chunk as { error?: { message?: string; code?: string | number } }).error
+          if (failure) {
+            const status = typeof failure.code === 'number' ? failure.code : undefined
+            throw Object.assign(new Error(failure.message ?? 'OpenRouter no ha completado la respuesta.'), { status, code: failure.code })
+          }
+          const delta = chunk.choices?.[0]?.delta as
             | { content?: string | null; reasoning?: string | null }
             | undefined
           if (delta?.reasoning) cb.onThinking(delta.reasoning)

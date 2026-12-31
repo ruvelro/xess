@@ -284,7 +284,7 @@ describe('comentarios de los agentes', () => {
     expect((await app.call('/api/game')).data.comments).toEqual({ 0: 'Tomo el centro.' })
 
     const home = app.home
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await expect.poll(() => JSON.parse(readFileSync(join(home, 'game.json'), 'utf8')).moves).toEqual(['e4'])
     await app.close()
     app = await start(home)
     expect((await app.call('/api/game')).data.comments).toEqual({ 0: 'Tomo el centro.' })
